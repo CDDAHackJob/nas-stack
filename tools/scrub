@@ -1,0 +1,213 @@
+#!/bin/sh
+# scrub -- refuse site data in the nas-stack tree, index or commits.
+#
+#   scrub tree DIR       every file under DIR: contents and path names
+#   scrub index          the git index (what the next commit would hold)
+#   scrub commit SHA     one commit: tree, path names, raw commit object
+#                        (message and trailers) and its author/committer
+#
+# The deny list is untracked (it holds the very values it hunts). Found at
+# $NAS_DENY_LIST, else `git config nas.denylist`, else
+# /etc/nas-stack/site/deny-list. One entry per line, `kind:value`:
+#   sub:VALUE    fixed substring, case ignored (addresses, serials,
+#                hostname: a serial sits inside a by-id name after `_`,
+#                which whole-word matching treats as part of the word)
+#   word:VALUE   whole word, case ignored (short names: a substring match
+#                would hit ordinary words)
+# Lines starting with # and blank lines are skipped.
+#
+# The public identity lives beside it in <deny-list>.identity:
+#   name=NAME
+#   email=EMAIL
+# `index` and `commit` refuse any author or committer that differs.
+#
+# Hits are reported by entry number, never by value, so the output can be
+# pasted anywhere. Exit 0 clean, 1 hits, 2 cannot run (missing deny list or
+# identity, bad usage): a hook treats every nonzero exit as a refusal.
+
+set -u
+me=scrub
+
+deny=${NAS_DENY_LIST:-}
+if [ -z "$deny" ]; then
+	deny=$(git config --get nas.denylist 2>/dev/null) || deny=""
+fi
+[ -n "$deny" ] || deny=/etc/nas-stack/site/deny-list
+if [ ! -r "$deny" ] || [ ! -s "$deny" ]; then
+	echo "$me: deny list $deny missing or empty -- refusing" >&2
+	exit 2
+fi
+
+hits=0
+hit() { echo "$me: $1" >&2; hits=$((hits+1)); }
+
+# entries: prints "N KIND VALUE" per entry (VALUE may hold spaces).
+# A CR left by a CRLF copy is stripped (a value ending in CR never matches),
+# and a list with no entry refuses: an empty list would pass everything.
+entries() {
+	n=0
+	cr=$(printf '\r')
+	while IFS= read -r l || [ -n "$l" ]; do
+		l=${l%"$cr"}
+		case $l in ''|'#'*) continue ;; esac
+		n=$((n+1))
+		k=${l%%:*}; v=${l#*:}
+		case $k in
+		sub|word) [ -n "$v" ] && printf '%s %s %s\n' "$n" "$k" "$v" ;;
+		*) echo "$me: deny list line $n has unknown kind '$k'" >&2; exit 2 ;;
+		esac
+	done < "$deny"
+	if [ "$n" -eq 0 ]; then
+		echo "$me: deny list $deny has no entries -- refusing" >&2
+		exit 2
+	fi
+}
+
+# opts KIND: grep flags for the kind.
+opts() { if [ "$1" = word ]; then echo "-i -w -F"; else echo "-i -F"; fi; }
+
+# names_match KIND VALUE: stdin is a list of path names.
+names_match() {
+	# shellcheck disable=SC2046
+	grep $(opts "$1") -e "$2" >/dev/null
+}
+
+check_identity() { # $1 label, $2 name, $3 email
+	want_name=""; want_email=""
+	idf="$deny.identity"
+	if [ ! -r "$idf" ]; then
+		echo "$me: identity file $idf missing -- refusing" >&2
+		exit 2
+	fi
+	cr=$(printf '\r')
+	while IFS= read -r l || [ -n "$l" ]; do
+		l=${l%"$cr"}
+		case $l in
+		name=*) want_name=${l#name=} ;;
+		email=*) want_email=${l#email=} ;;
+		esac
+	done < "$idf"
+	if [ -z "$want_name" ] || [ -z "$want_email" ]; then
+		echo "$me: identity file $idf needs name= and email= -- refusing" >&2
+		exit 2
+	fi
+	[ "$2" = "$want_name" ] && [ "$3" = "$want_email" ] ||
+		hit "$1 is not the public identity"
+}
+
+mode=${1:-}
+case $mode in
+tree)
+	dir=${2:-}
+	[ -d "$dir" ] || { echo "usage: $me tree DIR" >&2; exit 2; }
+	list=$(entries) || exit 2
+	tmp=$(mktemp) || exit 2
+	trap 'rm -f "$tmp"' EXIT
+	printf '%s\n' "$list" > "$tmp"
+	# A checkout's own .git (reflogs, config) is never pushed or
+	# mirrored, so it is skipped: commit and tag mode cover history.
+	while read -r n k v; do
+		[ -n "$n" ] || continue
+		# shellcheck disable=SC2046
+		files=$(cd "$dir" && grep -r -l --exclude-dir=.git $(opts "$k") -e "$v" . 2>/dev/null)
+		for f in $files; do hit "entry $n ($k) in $f"; done
+		(cd "$dir" && find . -path ./.git -prune -o -print) | names_match "$k" "$v" &&
+			hit "entry $n ($k) in a path name"
+	done < "$tmp"
+	for f in $(cd "$dir" && find . -path ./.git -prune -o -type l -print); do
+		hit "symlink $f: the repo holds none (a link's target is never scanned)"
+	done
+	;;
+index)
+	git rev-parse --git-dir >/dev/null 2>&1 || { echo "$me: not in a git repo" >&2; exit 2; }
+	list=$(entries) || exit 2
+	tmp=$(mktemp) || exit 2
+	trap 'rm -f "$tmp"' EXIT
+	printf '%s\n' "$list" > "$tmp"
+	while read -r n k v; do
+		[ -n "$n" ] || continue
+		# shellcheck disable=SC2046
+		files=$(git grep --cached -l $(opts "$k") -e "$v" 2>/dev/null)
+		for f in $files; do hit "entry $n ($k) in staged $f"; done
+		git ls-files --cached | names_match "$k" "$v" &&
+			hit "entry $n ($k) in a staged path name"
+	done < "$tmp"
+	for f in $(git ls-files -s | awk '$1 == "120000" { print $4 }'); do
+		hit "staged symlink $f: the repo holds none (a link's target is never scanned)"
+	done
+	# A script staged without its executable bit (a Windows clone records
+	# 100644) installs 0644 and its unit fails to start.
+	for f in $(git ls-files -s | awk '$1 == "100644" { print $4 }'); do
+		[ "$(git show ":$f" | head -c 2)" = '#!' ] &&
+			hit "staged script $f lacks its executable bit (git update-index --chmod=+x $f)"
+	done
+	an=$(git var GIT_AUTHOR_IDENT | sed 's/ <.*//')
+	ae=$(git var GIT_AUTHOR_IDENT | sed 's/.*<\(.*\)>.*/\1/')
+	cn=$(git var GIT_COMMITTER_IDENT | sed 's/ <.*//')
+	ce=$(git var GIT_COMMITTER_IDENT | sed 's/.*<\(.*\)>.*/\1/')
+	check_identity "next commit's author" "$an" "$ae"
+	check_identity "next commit's committer" "$cn" "$ce"
+	;;
+commit)
+	sha=${2:-}
+	git rev-parse --verify -q "$sha^{commit}" >/dev/null ||
+		{ echo "usage: $me commit SHA" >&2; exit 2; }
+	list=$(entries) || exit 2
+	tmp=$(mktemp) || exit 2
+	trap 'rm -f "$tmp"' EXIT
+	printf '%s\n' "$list" > "$tmp"
+	short=$(git rev-parse --short "$sha")
+	while read -r n k v; do
+		[ -n "$n" ] || continue
+		# shellcheck disable=SC2046
+		files=$(git grep -l $(opts "$k") -e "$v" "$sha" 2>/dev/null)
+		for f in $files; do hit "entry $n ($k) in commit $short file ${f#*:}"; done
+		git ls-tree -r --name-only "$sha" | names_match "$k" "$v" &&
+			hit "entry $n ($k) in a path name of commit $short"
+		git cat-file commit "$sha" | names_match "$k" "$v" &&
+			hit "entry $n ($k) in commit $short message or header"
+	done < "$tmp"
+	for f in $(git ls-tree -r "$sha" | awk '$1 == "120000" { print $4 }'); do
+		hit "symlink $f in commit $short: the repo holds none"
+	done
+	git ls-tree -r "$sha" | awk '$1 == "100644" { print $3, $4 }' > "$tmp.x"
+	while read -r blob f; do
+		[ "$(git cat-file blob "$blob" | head -c 2)" = '#!' ] &&
+			hit "script $f in commit $short lacks its executable bit"
+	done < "$tmp.x"
+	rm -f "$tmp.x"
+	check_identity "commit $short author" \
+		"$(git log -1 --format=%an "$sha")" "$(git log -1 --format=%ae "$sha")"
+	check_identity "commit $short committer" \
+		"$(git log -1 --format=%cn "$sha")" "$(git log -1 --format=%ce "$sha")"
+	;;
+tag)
+	# An annotated tag object: its message and tagger (rev-list peels a
+	# tag to its commit, so commit mode never sees these).
+	sha=${2:-}
+	[ "$(git cat-file -t "$sha" 2>/dev/null)" = tag ] ||
+		{ echo "usage: $me tag TAG-OBJECT-SHA" >&2; exit 2; }
+	list=$(entries) || exit 2
+	tmp=$(mktemp) || exit 2
+	trap 'rm -f "$tmp"' EXIT
+	printf '%s\n' "$list" > "$tmp"
+	while read -r n k v; do
+		[ -n "$n" ] || continue
+		git cat-file tag "$sha" | names_match "$k" "$v" &&
+			hit "entry $n ($k) in tag $sha message or header"
+	done < "$tmp"
+	tl=$(git cat-file tag "$sha" | sed -n 's/^tagger \(.*\) <\([^>]*\)> .*/\1\n\2/p')
+	check_identity "tag tagger" "$(printf '%s\n' "$tl" | sed -n 1p)" \
+		"$(printf '%s\n' "$tl" | sed -n 2p)"
+	;;
+*)
+	echo "usage: $me tree DIR | index | commit SHA | tag SHA" >&2
+	exit 2
+	;;
+esac
+
+if [ "$hits" -gt 0 ]; then
+	echo "$me: $hits finding(s) -- refused" >&2
+	exit 1
+fi
+exit 0

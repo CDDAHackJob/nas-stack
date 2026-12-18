@@ -1,0 +1,332 @@
+#!/bin/sh
+# nas-maint-finalize -- ExecStopPost for nas-maint.service. Runs on
+# EVERY end of the service: clean exit, crash, timeout, or kill. Per
+# MAINTENANCE_SPEC.md "Wrinkle #2 -- maintenance-failure event (fail-safe,
+# via finalize)":
+#
+#   1. If the run SENTINEL is present AND the success marker is absent,
+#      append ONE sev-2 "did not complete cleanly" event. Both halves are
+#      required -- marker-absent alone fires on every clean early exit
+#      (see the full note at the test itself).
+#   2. Remove the run sentinel + success marker, and clear the persistent
+#      run-started key so the next run starts clean.
+#   3. Publish a fresh idle `maint-next` record (TIMER_PLAN.md Half 1
+#      Publisher / item 4). Was never listed here before 2026-08-04 even
+#      though the body always had the section -- header and body now agree.
+#
+# The original item 1 -- "always restart hd-idle, then verify it came up,
+# sev 3 if not" -- was REMOVED 2026-08-04 along with hd-idle itself. The
+# pool drives now spin continuously, so there is no spin-down daemon to
+# restore and no failure mode to report. See plan-archive/HD_IDLE_REMOVAL_PLAN.md.
+#
+# Deliberately NOT run under `set -e` -- a failing command here must not
+# abort the script before it can report anything.
+#
+# TimeoutStopSec bounds this script. nas-maint.service explicitly sets
+# TimeoutStopSec=120 (NOT the 90s DefaultTimeoutStopUSec an earlier version
+# of this comment cited as "verified" -- BUG-032; the unit's override wins).
+# The event is emitted BEFORE any retry, and there is no retry loop here at
+# all, deliberately: a naive retry loop risks SIGKILL mid-retry, losing the
+# event along with the process.
+
+set -u
+
+SYSTEMCTL="${NAS_SYSTEMCTL:-systemctl}"
+TIMEOUT_BIN="${NAS_TIMEOUT:-timeout}"
+TIMEDATECTL="${NAS_TIMEDATECTL:-timedatectl}"
+
+STATE_DIR="${NAS_STATE_DIR:-/var/lib/nas-conky}"
+MAINT_DIR="${NAS_MAINT_STATE_DIR:-/var/lib/nas-maint}"
+
+LOG_FILE="$STATE_DIR/health-events.log"
+STATE_FILE="$MAINT_DIR/state"
+
+# These three MUST stay on tmpfs (/run) in production: they answer "is a run in
+# progress right now", so a reboot MUST clear them. Do NOT move them under
+# MAINT_DIR to make testing easier -- a sentinel surviving a reboot would make
+# finalize report a false "did not complete cleanly" on the next boot.
+# NAS_RUN_DIR exists only so a fixture run can isolate itself; found 2026-07-22
+# when a scratch-state-dir test still wrote /run/nas-maint.success on the host.
+RUN_DIR="${NAS_RUN_DIR:-/run}"
+RUN_SENTINEL="$RUN_DIR/nas-maint.running"
+SUCCESS_MARKER="$RUN_DIR/nas-maint.success"
+CURRENT_PHASE_FILE="$RUN_DIR/nas-maint.current-phase"
+
+# TIMER_PLAN.md Half 1 Publisher, "reachability fix" -- "end of nightly run"
+# IS finalize. Item 2's fourth published-fact file; item 4's PRIMARY
+# stale-active guard (rewrites idle the instant the service stops, every
+# case where the process actually terminates).
+MAINT_NEXT_FILE="$STATE_DIR/maint-next"
+DAY=86400
+
+PID_TAG="$$.$(date +%s%N 2>/dev/null || date +%s)"
+
+journal_log() {
+	logger -t nas-maint-finalize -- "$1" 2>/dev/null || printf 'nas-maint-finalize: %s\n' "$1" >&2
+}
+
+# BUG-074: the health-events log is shared by five writers (nas-feed-zpool,
+# nas-feed-smart, nas-maint, nas-maint-finalize, nas-backup) and is
+# rewritten in place by nas-maint's nightly archive step, which moves
+# acknowledged lines out. Every append and that rewrite hold one lock,
+# "<log>.lock", so no line can land in a copy the step has already read.
+# A lock that cannot be had (flock missing, lock file unopenable, held past
+# 10 s) never costs the event: the line is then appended without it.
+# DUPLICATED verbatim in all five writers; EVENTS_LOCK_TESTS.sh fails if the
+# copies drift. $1 = log path, $2..$5 = timestamp, severity, source, message.
+append_health_line() {
+	flock -w 10 -E 75 "$1.lock" sh -c \
+		'printf "%s\t%s\t%s\t%s\n" "$2" "$3" "$4" "$5" >> "$1"' \
+		_ "$1" "$2" "$3" "$4" "$5"
+	case $? in
+		0) return 0 ;;
+		66|75|126|127) ;;
+		*) return 1 ;;
+	esac
+	printf '%s\t%s\t%s\t%s\n' "$2" "$3" "$4" "$5" >> "$1"
+}
+
+log_event() {
+	sev="$1"; msg="$2"
+	ts="$(date +%s.%N)"
+	append_health_line "$LOG_FILE" "$ts" "$sev" "maint" "$msg" 2>/dev/null \
+		|| journal_log "could not append health-events line: $msg"
+}
+
+# ---------------------------------------------------------------------
+# TIMER_PLAN.md Half 1 Publisher / item 4 -- fresh idle maint-next record.
+#
+# DUPLICATED, not shared, from nas-maint's own candidate/next-anchor
+# arithmetic -- same reason list_drives() is duplicated rather than shared
+# there (nas-maint's own comment on that function): two separate `sh`
+# scripts cannot share a shell function without one sourcing (and thereby
+# executing) the other. What matters is that the two copies stay IDENTICAL,
+# not that there be one copy of the code -- verified by the cross-check
+# test in the offline suite (sweeps next_due_for across a multi-year range
+# and diffs this copy's output against nas-maint's own).
+#
+# Only scrub/long are needed here (short is excluded from Half 1 by
+# design), so next_short_anchor_after/last_sunday_epoch are NOT duplicated.
+# ---------------------------------------------------------------------
+
+epoch_for_date_0300() {
+	date -d "$1 03:00:00" +%s
+}
+
+nth_sunday_of_month() {
+	y="$1"; m="$2"; n="$3"
+	wd="$(date -d "$y-$m-01" +%u)"
+	if [ "$wd" -eq 7 ]; then first=1; else first=$((7 - wd + 1)); fi
+	day=$((first + (n - 1) * 7))
+	date -d "$y-$m-01 +$((day - 1)) days" +%Y-%m-%d
+}
+
+scrub_candidate_anchor() {
+	now="$1"
+	y="$(date -d "@$now" +%Y)"; m="$(date -d "@$now" +%-m)"
+	ds="$(nth_sunday_of_month "$y" "$m" 1)"
+	ep="$(epoch_for_date_0300 "$ds")"
+	if [ "$ep" -le "$now" ]; then
+		echo "$ep"
+	else
+		pm="$(date -d "$y-$m-01 -1 month" +%Y-%m)"
+		py="${pm%-*}"; pmo="${pm#*-}"
+		ds="$(nth_sunday_of_month "$py" "$pmo" 1)"
+		epoch_for_date_0300 "$ds"
+	fi
+}
+
+next_scrub_anchor_after() {
+	after="$1"
+	y="$(date -d "@$after" +%Y)"; m="$(date -d "@$after" +%-m)"
+	i=0
+	while [ "$i" -lt 15 ]; do
+		ds="$(nth_sunday_of_month "$y" "$m" 1)"
+		ep="$(epoch_for_date_0300 "$ds")"
+		if [ "$ep" -gt "$after" ]; then echo "$ep"; return 0; fi
+		nm="$(date -d "$y-$m-01 +1 month" +%Y-%m)"
+		y="${nm%-*}"; m="${nm#*-}"
+		i=$((i + 1))
+	done
+}
+
+long_candidate_anchor() {
+	now="$1"
+	y="$(date -d "@$now" +%Y)"
+	best=""
+	for qm in 1 4 7 10; do
+		ds="$(nth_sunday_of_month "$y" "$qm" 3)"
+		ep="$(epoch_for_date_0300 "$ds")"
+		if [ "$ep" -le "$now" ]; then
+			[ -z "$best" ] || [ "$ep" -gt "$best" ] && best="$ep"
+		fi
+	done
+	if [ -z "$best" ]; then
+		py=$((y - 1))
+		ds="$(nth_sunday_of_month "$py" 10 3)"
+		best="$(epoch_for_date_0300 "$ds")"
+	fi
+	echo "$best"
+}
+
+next_long_anchor_after() {
+	after="$1"
+	y="$(date -d "@$after" +%Y)"
+	i=0
+	while [ "$i" -lt 8 ]; do
+		for qm in 1 4 7 10; do
+			ds="$(nth_sunday_of_month "$y" "$qm" 3)"
+			ep="$(epoch_for_date_0300 "$ds")"
+			if [ "$ep" -gt "$after" ]; then echo "$ep"; return 0; fi
+		done
+		y=$((y + 1))
+		i=$((i + 1))
+	done
+}
+
+# $1 = scrub_anchor_ts | long_anchor_ts. STATE_FILE uses nas-maint's own
+# "key: value" internal format (colon-space) -- NOT the key=value idiom
+# maint-next itself uses; different file, different established format.
+# -1 (maximally overdue, same default nas-maint's own load_state_fresh
+# uses for a missing/absent key) on any absence -- never a crash, never a
+# fabricated "just closed".
+get_anchor_ts() {
+	[ -f "$STATE_FILE" ] || { echo -1; return; }
+	line="$(grep -m1 "^${1}: " "$STATE_FILE" 2>/dev/null)"
+	if [ -n "$line" ]; then
+		v="${line#"${1}": }"
+		# `[!0-9-]` alone accepts a MISPLACED minus: `-`, `--`, `1-2` and
+		# `9-` all pass it and then reach next_due_for's raw
+		# `[ "$closed" -ge "$candidate" ]` as "Illegal number" -- confirmed
+		# live against this script before the rewrite below. Strip at most
+		# one leading sign, then require digits only. Leading zeros are
+		# dropped too: this value is only test-compared here, but a
+		# zero-padded epoch would be an invalid octal literal to any $(( ))
+		# a later edit adds. Same rule as nas-maint's guard_numeric();
+		# duplicated rather than shared for the reason this file's header
+		# already gives for next_due_for.
+		sign=""
+		case "$v" in -*) sign="-"; v="${v#-}" ;; esac
+		case "$v" in
+			''|*[!0-9]*) echo -1; return ;;
+		esac
+		lead="${v%%[!0]*}"; v="${v#"$lead"}"; [ -z "$v" ] && v=0
+		if [ "${#v}" -gt 18 ]; then echo -1; return; fi
+		echo "$sign$v"
+	else
+		echo -1
+	fi
+}
+
+# next-due date for scrub|long: if its current candidate anchor is already
+# closed (last-closed >= candidate), the next occurrence; else the
+# candidate itself -- same rule as nas-maint's own next_due_for().
+next_due_for() {
+	task="$1"; now="$2"
+	if [ "$task" = scrub ]; then
+		candidate="$(scrub_candidate_anchor "$now")"
+		closed="$(get_anchor_ts scrub_anchor_ts)"
+	else
+		candidate="$(long_candidate_anchor "$now")"
+		closed="$(get_anchor_ts long_anchor_ts)"
+	fi
+	if [ "$closed" -ge "$candidate" ]; then
+		if [ "$task" = scrub ]; then next_scrub_anchor_after "$candidate"; else next_long_anchor_after "$candidate"; fi
+	else
+		echo "$candidate"
+	fi
+}
+
+# Fresh, fully-recomputed idle record (ts/active=0/next_epoch/type) -- NOT
+# a flag-flip over whatever next_epoch/type happened to be sitting there
+# from before this run (TIMER_PLAN.md Half 1 Publisher, reachability fix).
+# The run that just finished likely changed the very anchor this value
+# depends on. Same atomic-write idiom as nas-maint itself: never mktemp,
+# "$FILE.$PID_TAG.tmp" then mv -f, check the write before the rename.
+publish_maint_idle() {
+	now="$(date +%s)"
+	scrub_next="$(next_due_for scrub "$now")"
+	long_next="$(next_due_for long "$now")"
+	if [ "$scrub_next" -le "$long_next" ]; then
+		type=scrub; next_epoch="$scrub_next"
+	else
+		type=long; next_epoch="$long_next"
+	fi
+	content="ts=$now
+active=0
+next_epoch=$next_epoch
+type=$type"
+	tmp="$MAINT_NEXT_FILE.$PID_TAG.tmp"
+	if printf '%s\n' "$content" > "$tmp" 2>/dev/null && [ -s "$tmp" ] && grep -q '^ts=' "$tmp" 2>/dev/null; then
+		mv -f "$tmp" "$MAINT_NEXT_FILE" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; journal_log "maint-next idle publish failed (rename)"; }
+	else
+		rm -f "$tmp" 2>/dev/null
+		journal_log "maint-next idle publish failed (write/validate)"
+	fi
+}
+
+# --- 1. Sentinel present but no success marker => a window OPENED and did
+# not reach step 8. The sentinel is the load-bearing half of this test: it
+# is created only immediately before the first real work of a window, so its
+# presence is what distinguishes "a window opened and died" from "the run
+# deliberately exited before doing anything".
+#
+# Testing the marker ALONE is wrong and was the landing-1 defect: every
+# clean early exit -- empty work list (step 0.8), unsynchronized clock
+# (0.1), resilver gate (0.3), retry cap (0.7), losing the whole-run flock
+# -- also has no marker. The nightly no-op is the COMMON case, so that
+# version emitted a sev-2 nearly every night and drove the panel
+# annunciator to orange on a perfectly healthy run (observed live
+# 2026-07-22, with the unit reporting Result=success). An annunciator that
+# cries wolf nightly trains the operator to ignore the real alarm.
+if [ -e "$RUN_SENTINEL" ] && [ ! -e "$SUCCESS_MARKER" ]; then
+	log_event 2 "maintenance run did not complete cleanly (drives may be untested)"
+fi
+
+# --- 2. Clean up sentinels and clear the persistent run-started key, ---
+# so a stale key never reports a power-loss interruption that already
+# has a reporter here (no-double-emit, see "On-disk state layout").
+rm -f "$RUN_SENTINEL" "$SUCCESS_MARKER" "$CURRENT_PHASE_FILE" 2>/dev/null
+
+if [ -f "$STATE_FILE" ]; then
+	# Minimal, best-effort flock'd rewrite that drops any `run_started:`
+	# line -- same temp+rename idiom as the orchestrator, deliberately not
+	# sharing its lock file (this is a brief per-write lock, distinct from
+	# the whole-run lock, exactly like every other state mutation).
+	exec 8>"$MAINT_DIR/.state.lock"
+	flock 8
+
+	tmp="$STATE_FILE.$PID_TAG.tmp"
+	if grep -v '^run_started: ' "$STATE_FILE" > "$tmp" 2>/dev/null && [ -s "$tmp" ] && grep -q '^version: ' "$tmp"; then
+		mv -f "$tmp" "$STATE_FILE" 2>/dev/null || { rm -f "$tmp"; journal_log "could not clear run-started key (rename failed)"; }
+	else
+		rm -f "$tmp" 2>/dev/null
+		journal_log "could not clear run-started key (write/validate failed)"
+	fi
+
+	flock -u 8
+	exec 8>&-
+fi
+
+# --- 3. TIMER_PLAN.md Half 1 Publisher / item 4 primary guard: publish a
+# fresh idle maint-next record. ALWAYS runs (ExecStopPost fires on clean
+# exit, crash, timeout, and kill alike) -- this is what makes it the fast,
+# no-window layer for every case where the process actually terminates;
+# only a genuine hang (never terminating) escapes it, which is what item
+# 4's separate poll.lua staleness fallback exists to catch.
+#
+# CLOCK GATE (BUG-047): ExecStopPost also fires when the service DECLINED
+# for an unsynced clock -- and this publish stamps `date +%s` into a file
+# whose staleness check trusts that ts. A wrong-future ts reads as fresh
+# indefinitely; a wrong next_epoch shows a wrong countdown. cmd_skip and
+# cmd_run already gate their publishes behind the same check; finalize was
+# the one publisher that didn't. Skipping the publish here is safe: the
+# maint-next file keeps its previous record, and poll.lua's own staleness
+# fallback covers the gap exactly as it does for a hang. ------------------
+if "$TIMEDATECTL" show -p NTPSynchronized --value 2>/dev/null | grep -q yes; then
+	publish_maint_idle
+else
+	journal_log "maint-next idle publish skipped: clock not NTP-synchronized"
+fi
+
+exit 0

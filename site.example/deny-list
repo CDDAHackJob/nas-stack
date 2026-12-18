@@ -1,0 +1,8 @@
+# Not read by the stack: tools/scrub reads the copy at
+# /etc/nas-stack/site/deny-list (or $NAS_DENY_LIST). kind:value per line.
+#   sub:VALUE   fixed substring, case ignored (addresses, serials, hostname)
+#   word:VALUE  whole word, case ignored (short names)
+sub:192.0.2.
+sub:XXXXXXXX
+sub:examplehost
+word:user1

@@ -1,0 +1,56 @@
+[Unit]
+Description=HDD-temperature-driven bay fan control (nct6798 pwm7)
+
+# NO After= on nas-events-smart, and none is wanted. Boot ordering is
+# deliberately unspecified: before the daemon's first read the BIOS curve is
+# already running, which is the status quo, and "no data yet" is a specified
+# state (boot grace -> floor), not an error. Ordering against the feeder would
+# also be the first thread of exactly the coupling the isolation constraint
+# exists to prevent.
+After=local-fs.target
+
+# LOAD-BEARING, NOT BOILERPLATE. With systemd's default start limiter a
+# crash-loop ends with the unit PERMANENTLY STOPPED -- which is the only
+# realistic way this daemon is absent long enough to matter. Never give up
+# restarting. (Belongs in [Unit], not [Service].)
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/nas-fanctl
+
+# The single handoff: the BIOS is trusted with pwm7 in exactly one
+# circumstance -- this service cannot run. ExecStopPost is the only hook that
+# survives SIGKILL, so it is the only correct home for it. Unconditional: no
+# temperature, no zone, no branch on how the daemon died.
+ExecStopPost=/usr/local/bin/nas-fanctl --handoff
+
+Restart=always
+RestartSec=2
+
+# Creates /run/nas-fanctl (0755, root) for the status file the panel reads,
+# and REMOVES it on every stop -- crash and SIGKILL included.
+#
+# Do NOT add RuntimeDirectoryPreserve=. The default (no) is what makes the
+# invariant hold: the status file exists if and only if fanctl owns pwm7. The
+# handoff above and the panel going grey are then two halves of one guarantee,
+# fired by one event, with nothing to keep in sync. Preserving the directory
+# would leave the panel rendering a live zone in fanctl's colours while the
+# BIOS actually owned the channel -- the display lying about precisely the
+# condition it exists to report.
+RuntimeDirectory=nas-fanctl
+
+# Root is required: it writes /sys/class/hwmon/hwmonN/pwm7*.
+User=root
+
+# Modest hardening only. DO NOT SET ProtectKernelTunables=yes OR
+# ProtectSystem=strict WITHOUT AN EXCEPTION FOR /sys -- both remount /sys
+# read-only, the PWM writes then fail silently every tick, and the fans sit on
+# whatever the BIOS last commanded while the panel cheerfully reports a live
+# zone. That failure looks exactly like a working daemon.
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

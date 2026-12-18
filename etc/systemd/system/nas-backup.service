@@ -1,0 +1,62 @@
+[Unit]
+Description=NAS OS backup (rsync -> zfs snapshot -> zfs send -c | age -> prune)
+# zfs-mount.target, not zfs-import.target (BUG-029): import only guarantees
+# the import was ATTEMPTED -- the rsync writes into /vault/os-backups/...,
+# and with Persistent=true a missed run fires right after boot, exactly the
+# window where the pool is imported but datasets are still mounting. An
+# rsync landing on the bare mountpoint directory would report success and
+# be silently shadowed the moment the real dataset mounts.
+After=zfs-mount.target
+Wants=zfs-mount.target
+# The partition-table dump, .age artifacts, and baseline all land under
+# /recovery (its own partition, fstab pass-2) -- refuse to run with it
+# unmounted rather than filling the root filesystem under the stub (same
+# defect family as the tier3 [ -d ] check, BUG-058).
+RequiresMountsFor=/recovery
+# Deliberately NOT After=nas-maint.service -- the two stay independent
+# schedulers (BACKUP_PLAN.md item 6, "mirror the patterns, don't merge").
+# Mutual exclusion is a flock -n try-lock inside the script itself, not
+# systemd ordering -- an After= here would make backup WAIT for
+# nas-maint instead of just skipping this window when it collides.
+
+[Service]
+# Type=oneshot, NOT notify: nas-maint.service uses Type=notify because
+# its script sends systemd-notify READY=1/WATCHDOG=1 pings. nas-backup
+# does not send those (not yet built) -- shipping Type=notify without
+# matching script support would recreate this box's own documented
+# deploy-only defect ("NotifyAccess=main + a POSIX sh script = permanent
+# hang", the maintenance orchestrator notes). Revisit together if
+# WatchdogSec protection is ever added -- script and unit must change in
+# the same commit, not independently.
+Type=oneshot
+StateDirectory=nas-backup
+# Provisional, like nas-maint's own 47h -- this pipeline is measured
+# much faster than nas-maint's self-tests (real benchmarks in
+# BACKUP_PLAN.md put the old, slower 7z-based approach at under an hour
+# even at max capacity; rsync+zstd-3 is faster still), but the full
+# rsync+snapshot+send+verify+prune sequence hasn't been measured
+# end-to-end yet. 2h is a placeholder ceiling, not a measured one.
+TimeoutStartSec=2h
+# The verb is REQUIRED (2026-08-08). A bare `nas-backup` no longer runs the
+# scheduled entrypoint -- it prints help and exits 2 -- so this line and the
+# script's dispatch are a matched pair that must change together.
+ExecStart=/usr/local/bin/nas-backup scheduled-run
+# Vault snapshot hook (SAMBA_PLAN.md section 4.10). ExecStopPost, NOT a
+# second ExecStart line and NOT its own timer, for three reasons:
+#   1) systemd runs ExecStopPost on EVERY activation -- including when
+#      ExecStart failed, and when the run deferred because nas-maint held
+#      the flock -- so the weekly snapshot does not depend on the backup
+#      having had work to do.
+#   2) It is guaranteed to run LAST, after the rsync/send/prune pipeline, so
+#      it adds no I/O contention to the capture and the pool disks are
+#      already spun up (they park 30 min after idle; a standalone timer at
+#      any other hour would pay a fresh 8-drive wake for ~17 KB of metadata).
+#   3) One authoritative trigger. sanoid's own timer is MASKED, not merely
+#      disabled -- a package upgrade can re-enable a disabled unit, and two
+#      things taking the same weekly snapshot is ambiguity with no benefit
+#      (sanoid is idempotent within a policy period, so the second would
+#      simply no-op -- the cost is confusion, not duplicate snapshots).
+# The hook always exits 0; a snapshot failure reports via health-events.log
+# (source `snapshot`, severity 1), never by failing this unit.
+ExecStopPost=/usr/local/bin/nas-backup snapshot-hook
+# (root by default)

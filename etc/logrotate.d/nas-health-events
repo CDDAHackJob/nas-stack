@@ -1,0 +1,28 @@
+# Install to /etc/logrotate.d/nas-health-events
+#
+# Rotates the ARCHIVE of acknowledged health-events lines, never the live
+# log (BUG-074). The live log /var/lib/nas-conky/health-events.log holds
+# every line poll.lua still counts, and only an operator ack may make one
+# stop counting; rotating it used to drop unacked events from the count
+# every Sunday. nas-maint's nightly archive step moves acked lines into
+# health-events.archive under the log lock, and keeps the live log small by
+# itself (acked lines leave nightly; a long unacked backlog is condensed).
+#
+# The archive is appended only by that step, which opens, writes and closes
+# it in one go, so a plain rename rotation is safe and copytruncate (whose
+# copy-then-truncate gap can lose a line) is not needed. nocreate: the next
+# archive step creates the file when it has something to write.
+#
+# The live log's own rotated generations from before this change
+# (health-events.log.1 ... .8) are no longer touched by anything; they stay
+# readable through `nas-maint log`.
+/var/lib/nas-conky/health-events.archive {
+	weekly
+	rotate 8
+	maxsize 5M
+	missingok
+	notifempty
+	nocreate
+	compress
+	delaycompress
+}

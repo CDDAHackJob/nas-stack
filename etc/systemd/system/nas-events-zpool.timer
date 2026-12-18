@@ -1,0 +1,16 @@
+[Unit]
+Description=Run the zpool health-events feeder periodically
+# EXPECTED_FEEDERS['zpool'] = 180s max-staleness (poll.lua). OnCalendar fires on
+# a fixed wall-clock 60s grid (independent of run duration), so spacing stays a
+# true 60s -> exactly 3 beats within the 180s window per the liveness contract.
+# (OnUnitActiveSec counted from activation + the ~4-5s run, giving ~65s spacing
+# and only ~2.7 beats in-window.) OnBootSec keeps a prompt first beat after boot.
+After=time-sync.target
+
+[Timer]
+OnBootSec=90s
+OnCalendar=*:*:00
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

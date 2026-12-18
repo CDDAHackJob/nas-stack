@@ -1,0 +1,3 @@
+# LF everywhere, whatever the committing machine's settings: a CRLF shell
+# script or hook fails (`: not found`), and a CRLF hook exits 0 unchecked.
+* text=auto eol=lf

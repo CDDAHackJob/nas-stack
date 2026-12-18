@@ -1,0 +1,36 @@
+[Unit]
+Description=conky status display on the USB status panel
+Documentation=file:///usr/src/beadadrm-1.0/README.provenance
+Requires=nas-xvfb.service
+After=nas-xvfb.service
+# LOAD-BEARING, NOT BOILERPLATE (BUG-030) -- see nas-xvfb.service's
+# comment: without this, 5 rapid crashes (e.g. a bad hot-reload parse) in
+# 10s permanently stop the unit despite Restart=always; panel goes dark
+# until a manual reset-failed. RestartSec=3 keeps the loop tame.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=DISPLAY=:1
+# Cookie written by nas-xvfb.service (ExecStartPre); X access control is on.
+Environment=XAUTHORITY=/run/nas-xvfb/auth
+# Creates /var/lib/nas-conky (on the NVMe root).  poll.lua caches last-known
+# disk temps there on shutdown (lua_shutdown_hook, fired by the SIGTERM that
+# stop/restart sends) and reloads them at startup, so a restart while drives are
+# parked shows their retained temperature without waking them.
+# The heartbeats/ and active/ subdirs hold the health-events feeders' per-feeder
+# liveness beats and live severity levels (see EVENTS_COUNTER_PLAN.md); poll.lua
+# only reads them, the feeders write them.  Declared here so a re-provision of the
+# StateDirectory recreates the subdirs too, not just the top dir.
+StateDirectory=nas-conky nas-conky/heartbeats nas-conky/active
+# Runs as root: poll.lua calls `zpool list`, which needs it.  Temperatures now
+# come from world-readable hwmon sysfs, so root is no longer needed for those.
+#
+# nas-panel.conf uses own_window_type = 'override': there is no window manager
+# on :1, so a 'panel'/'normal' type window would never be mapped or positioned.
+ExecStart=/usr/local/bin/conky -c /opt/nas-conky/nas-panel.conf
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

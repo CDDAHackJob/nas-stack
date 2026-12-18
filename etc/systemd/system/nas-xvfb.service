@@ -1,0 +1,40 @@
+[Unit]
+Description=Headless X server for the USB status panel (DISPLAY=:1)
+Documentation=file:///usr/src/beadadrm-1.0/README.provenance
+# Deliberately headless: a real X server that owns card1 becomes a DRM master,
+# does modesets, and (on a non-active VT) periodically clears its framebuffer to
+# black -- which reaches the panel as flicker. Xvfb renders purely to memory.
+#
+# LOAD-BEARING, NOT BOILERPLATE (BUG-030, same rationale as nas-fanctl's
+# own comment): with systemd's default start limiter (5 in 10s), a crash
+# loop -- a stale /dev/shm fbdir lock, a :1 socket race on a fast boot --
+# ends with this unit PERMANENTLY STOPPED and the whole panel dark until a
+# manual reset-failed. Restart=always is meaningless without this.
+# RestartSec=2 below keeps an unbounded loop tame.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# X access control (cookie auth). A fresh cookie is written on every start
+# into a root-only runtime dir; nas-conky reads it via XAUTHORITY and, as
+# a new process after any Xvfb restart, always reads the current one.
+# The entry is wildcard-family (ffff), so it does not depend on the hostname.
+# The cookie reaches xauth on stdin, never argv (/proc is world-readable).
+# FAIL-CLOSED: if the -auth file is missing Xvfb starts with access control
+# OFF, so any failure here (incl. the final test -s) fails the start.
+# UMask=0077 makes the -fbdir framebuffer file root-only (it shows the
+# panel, incl. remote IPs); nas-fbcopy reads it as root.
+# Ad-hoc root captures need XAUTHORITY=/run/nas-xvfb/auth.
+# EXPECTED journal noise every start, not a fault: xauth prints
+# "file /run/nas-xvfb/auth.new does not exist" (and auth.new.w) when it
+# creates each file.
+RuntimeDirectory=nas-xvfb
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStartPre=/bin/sh -c 'f=/run/nas-xvfb/auth; rm -f "$f.new" "$f.new.w"; echo "add :1 . $(/usr/bin/mcookie)" | /usr/bin/xauth -q -f "$f.new" source - && /usr/bin/xauth -f "$f.new" nlist | sed "s/^..../ffff/" | /usr/bin/xauth -q -f "$f.new.w" nmerge - && rm -f "$f.new" && mv -f "$f.new.w" "$f" && test -s "$f"'
+ExecStart=/usr/bin/Xvfb :1 -screen 0 800x480x24 -fbdir /dev/shm -nolisten tcp -auth /run/nas-xvfb/auth
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

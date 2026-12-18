@@ -1,0 +1,33 @@
+#!/bin/sh
+# pre-push -- scrub every commit about to be pushed: tree, path names,
+# message, author and committer. A commit that reaches Forgejo syncs to the
+# public mirror at once, and a force-push erases nothing there, so this is
+# the last check. git feeds "<local ref> <local sha> <remote ref> <remote sha>"
+# lines on stdin; $1 is the remote's name.
+set -u
+remote=$1
+scrub="$(git rev-parse --show-toplevel)/tools/scrub"
+zero=0000000000000000000000000000000000000000
+bad=0
+while read -r lref lsha rref rsha; do
+	[ "$lsha" = "$zero" ] && continue          # deleting a ref: nothing to scrub
+	# An annotated tag: its own message and tagger, then its commits below.
+	if [ "$(git cat-file -t "$lsha")" = tag ]; then
+		"$scrub" tag "$lsha" || bad=1
+	fi
+	# A rev-list failure (say, a remote sha this clone lacks: fetch first)
+	# refuses the push; it never passes it unscrubbed.
+	if [ "$rsha" = "$zero" ]; then
+		commits=$(git rev-list "$lsha" --not --remotes="$remote") || { bad=1; continue; }
+	else
+		commits=$(git rev-list "$rsha..$lsha") || { bad=1; continue; }
+	fi
+	for c in $commits; do
+		"$scrub" commit "$c" || bad=1
+	done
+done
+if [ "$bad" -ne 0 ]; then
+	echo "pre-push: refused -- nothing was pushed" >&2
+	exit 1
+fi
+exit 0

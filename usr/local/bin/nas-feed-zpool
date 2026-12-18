@@ -1,0 +1,532 @@
+#!/bin/sh
+# nas-feed-zpool -- Phase 2 zpool feeder for the status panel's health-events
+# counter. Watches `zpool status POOL`, classifies worst severity 0-3 per
+# EVENTS_COUNTER_PLAN.md's rubric, logs EDGES (state transitions/escalations)
+# to health-events.log, and publishes a live severity level + heartbeat every
+# successful cycle. poll.lua (the reader side, already deployed) consumes all
+# three; this script never touches poll.lua, nas-panel.conf, or
+# EXPECTED_FEEDERS.
+#
+# Read-only: only `zpool status` is invoked. No `zpool scrub`/`clear`/
+# `events -c`, no disk I/O -- safe at a fast cadence even with the pool HDDs
+# parked by hd-idle (see EVENTS_COUNTER_PLAN.md and the drive spin-down
+# notes).
+#
+# Feeder contract (EVENTS_COUNTER_PLAN.md, "Feeder contract summary"):
+#   1) source name = "zpool" (registered in poll.lua's EXPECTED_FEEDERS; not
+#      touched here).
+#   2) classify worst severity 1-3 per issue (rubric below).
+#   3) log edges only, one line per entity transition/escalation, via a
+#      per-entity last-state file.
+#   4) append `ts \t sev \t source \t message` as ONE line via `>>`.
+#   5) heartbeat every successful cycle (temp+rename), withheld on failure.
+#   6) active level published the same cycle as the heartbeat.
+#   7) run as root; runtime NTPSynchronized gate (After=time-sync.target is
+#      inert on this box -- see the clock-gate block below); logrotate
+#      stanza (separate file).
+#
+# Severity rubric (this feeder's slice):
+#   0 - pool ONLINE, every vdev/device ONLINE, "No known data errors", no scan
+#       alarm.
+#   1 - YELLOW: isolated/static checksum errors on a device; a completed scrub
+#       that repaired data (self-healing, no longer ongoing).
+#   2 - ORANGE: pool/vdev DEGRADED; a device OFFLINE; resilver in progress;
+#       nonzero read/write error counts; a checksum count that is still
+#       CLIMBING cycle over cycle (vs. a static leftover count -> 1).
+#   3 - RED: any device FAULTED/REMOVED/UNAVAIL/SPLIT/unrecognized state;
+#       pool state FAULTED/SUSPENDED/unrecognized; "errors:" reports anything
+#       other than "No known data errors" (permanent errors).
+
+set -u
+
+POOL="${NAS_ZPOOL_NAME:-vault}"
+STATE_DIR="${NAS_STATE_DIR:-/var/lib/nas-conky}"
+HB_FILE="$STATE_DIR/heartbeats/zpool"
+ACTIVE_FILE="$STATE_DIR/active/zpool"
+LOG_FILE="$STATE_DIR/health-events.log"
+ENTITY_STATE_FILE="$STATE_DIR/feed-zpool.state"
+POOL_STATE_FILE="$STATE_DIR/pool-state"
+PID_TAG="$$.$(date +%s%N 2>/dev/null || date +%s)"
+
+# Guarantee our own output directories. STATE_DIR is overridable
+# (NAS_STATE_DIR) and this script is run by hand and by test harnesses as well
+# as by its timer, so it cannot assume some other unit provisioned these -- the
+# real tree's subdirs happen to be created by nas-conky.service's
+# StateDirectory=, which is a dependency this script should not have. Without
+# this, a missing subdir makes the heartbeat/active writes fail while the script
+# still exits 0: the panel greys with the cause buried in the journal.
+# `[ -d ]` is a shell builtin, so the normal case costs no fork.
+[ -d "$STATE_DIR/heartbeats" ] && [ -d "$STATE_DIR/active" ] || \
+	mkdir -p "$STATE_DIR/heartbeats" "$STATE_DIR/active"
+
+# BUG-074: the health-events log is shared by five writers (nas-feed-zpool,
+# nas-feed-smart, nas-maint, nas-maint-finalize, nas-backup) and is
+# rewritten in place by nas-maint's nightly archive step, which moves
+# acknowledged lines out. Every append and that rewrite hold one lock,
+# "<log>.lock", so no line can land in a copy the step has already read.
+# A lock that cannot be had (flock missing, lock file unopenable, held past
+# 10 s) never costs the event: the line is then appended without it.
+# DUPLICATED verbatim in all five writers; EVENTS_LOCK_TESTS.sh fails if the
+# copies drift. $1 = log path, $2..$5 = timestamp, severity, source, message.
+append_health_line() {
+	flock -w 10 -E 75 "$1.lock" sh -c \
+		'printf "%s\t%s\t%s\t%s\n" "$2" "$3" "$4" "$5" >> "$1"' \
+		_ "$1" "$2" "$3" "$4" "$5"
+	case $? in
+		0) return 0 ;;
+		66|75|126|127) ;;
+		*) return 1 ;;
+	esac
+	printf '%s\t%s\t%s\t%s\n' "$2" "$3" "$4" "$5" >> "$1"
+}
+
+# --- 0. Clock gate (BUG-031). The header's item 7 cited After=time-sync.target
+# as the timestamp protection, but on this box that target is inert:
+# systemd-time-wait-sync is disabled, nothing pulls the target into the boot
+# transaction, and even active it only orders against timesyncd STARTING,
+# never against the clock being CORRECT (nas-maint.service's own comment
+# documents this; its script and nas-backup both carry this same runtime
+# check as "the real guard"). A boot-time cycle ahead of NTP sync would
+# otherwise stamp a wrong epoch into health-events.log and the heartbeat.
+# Declining withholds the beat -- the panel greying briefly at boot until
+# sync is the designed "data can't be trusted yet" response, not a fault.
+if [ "$(timeout 10 timedatectl show -p NTPSynchronized --value 2>/dev/null)" != "yes" ]; then
+	echo "nas-feed-zpool: declined, clock not NTP-synchronized" >&2
+	exit 0
+fi
+
+# --- 1. Query the pool (read-only; safe with parked HDDs -- kernel/cache
+# only, no ATA I/O). `timeout` is a defensive addition beyond the plan's
+# literal text: it still runs only the same read-only `zpool status`, it just
+# refuses to let a oneshot cycle hang forever if the pool were ever truly
+# wedged. A failed/timed-out query withholds heartbeat + active (this is how
+# "zpool offline -> panel greys" happens without poll.lua ever touching zpool).
+STATUS_TXT="$(timeout 25 zpool status "$POOL" 2>&1)"
+RC=$?
+if [ "$RC" -ne 0 ] || [ -z "$STATUS_TXT" ]; then
+	# Withhold beat + active on purpose. Do not log a phantom edge here --
+	# a failed check is not itself a classified pool condition.
+	#
+	# Pool-state annunciator (POOL_STATE_PLAN.md, Phase 1): a definitive
+	# "no such pool" is a real answer (not imported / exported) and gets
+	# published as token "missing". Any other failure (timeout, transient
+	# error) is indeterminate -- publish nothing and let pool-state age past
+	# its staleness threshold and read as unknown. This is additive to the
+	# existing withhold-and-exit behavior above, which is unchanged.
+	# `case` glob rather than `grep` -- same test, no fork.
+	case "$STATUS_TXT" in *"no such pool"*)
+		POOL_STATE_TMP="$POOL_STATE_FILE.$PID_TAG.tmp"
+		if printf 'ts=%s\nstate=missing\n' "$(date +%s)" > "$POOL_STATE_TMP"; then
+			mv -f "$POOL_STATE_TMP" "$POOL_STATE_FILE"
+		else
+			rm -f "$POOL_STATE_TMP"
+		fi
+		;;
+	esac
+	exit 1
+fi
+
+# --- 2. Classify: parse `zpool status` text into per-entity current records.
+# Fields: entity<TAB>sev<TAB>raw<TAB>message
+# entity is one of: pool, errors, scan, vdev:<name>, dev:<name>.
+# raw for vdev/dev is "STATE:READ:WRITE:CKSUM" (needed by step 3 below to
+# detect a CLIMBING checksum count across cycles); raw for pool/errors/scan is
+# free text used only for change-detection, not re-parsed.
+CURRENT="$(printf '%s\n' "$STATUS_TXT" | awk '
+function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+function state_sev(st,   s) {
+	s = st
+	if (s == "ONLINE")   return 0
+	if (s == "AVAIL")    return 0   # hot spare, standby-healthy (not in vault today)
+	if (s == "INUSE")    return 0   # activated spare -- healthy itself; the drive it
+	                                # replaced still shows FAULTED and rings its own alarm
+	if (s == "DEGRADED") return 2
+	if (s == "OFFLINE")  return 2
+	if (s == "FAULTED")  return 3
+	if (s == "UNAVAIL")  return 3
+	if (s == "REMOVED")  return 3
+	if (s == "SPLIT")    return 3
+	return 3   # unrecognized state token -- fail loud, never silently 0
+}
+BEGIN { in_table = 0; pool_indent = -1 }
+/^[ \t]*state:/ {
+	v = $0; sub(/^[ \t]*state:[ \t]*/, "", v); pool_state = trim(v); next
+}
+/^errors:/ {
+	v = $0; sub(/^errors:[ \t]*/, "", v); errors_val = trim(v); next
+}
+/^[ \t]*scan:/ {
+	v = $0; sub(/^[ \t]*scan:[ \t]*/, "", v); scan_val = trim(v); next
+}
+/NAME[ \t]+STATE[ \t]+READ[ \t]+WRITE[ \t]+CKSUM/ { in_table = 1; next }
+in_table && /^[ \t]*$/ { in_table = 0; next }
+in_table {
+	line = $0
+	indent = 0
+	while (substr(line, indent + 1, 1) == " " || substr(line, indent + 1, 1) == "\t") indent++
+	trimmed = trim(line)
+	n = split(trimmed, f, /[ \t]+/)
+	name = f[1]; st = f[2]; rd = f[3]; wr = f[4]; ck = f[5]
+	# Section-header rows -- `logs` (SLOG), `cache` (L2ARC), `spares`, `special`,
+	# `dedup` -- are a bare label with NO STATE column (n < 2). They are structural,
+	# not devices; without this skip the empty STATE fell through the state_sev
+	# else -> 3 branch and painted a healthy pool RED. A SLOG is planned and L2ARC is
+	# possible, so this is load-bearing here, not hypothetical. Real device rows
+	# always carry STATE + 3 counts (n >= 2), so this never drops a device.
+	if (n < 2) next
+	if (pool_indent < 0) { pool_indent = indent; next }  # pool root row -- covered by "state:"
+	kind = (indent <= pool_indent + 2) ? "vdev" : "dev"
+	sev = state_sev(st)
+	if (rd + 0 > 0 || wr + 0 > 0) { if (sev < 2) sev = 2 }
+	if (ck + 0 > 0 && sev < 1) sev = 1
+	msg = kind " " name " state " st " read " rd " write " wr " cksum " ck
+	printf "%s:%s\t%d\t%s:%s:%s:%s\t%s\n", kind, name, sev, st, rd, wr, ck, msg
+}
+END {
+	if (pool_state == "") pool_state = "UNKNOWN"
+	psev = state_sev(pool_state)
+	if (pool_state == "SUSPENDED") psev = 3
+	printf "pool\t%d\t%s\tpool state %s\n", psev, pool_state, pool_state
+
+	if (errors_val == "") errors_val = "unknown"
+	esev = (errors_val ~ /^No known data errors/) ? 0 : 3
+	graw = errors_val; gsub(/\t/, " ", graw)
+	printf "errors\t%d\t%s\t%s\n", esev, graw, "errors: " graw
+
+	if (scan_val == "") scan_val = "none"
+	graw = scan_val; gsub(/\t/, " ", graw)
+	# Only a LIVE scan condition raises severity. A resilver in progress means
+	# redundancy is currently reduced -> 2. A COMPLETED scrub that repaired data
+	# is NOT a live condition: publishing it as an active LEVEL would stick the
+	# panel yellow and UN-CLEARABLE (the active layer holds color regardless of
+	# ack) until the next scrub weeks later -- and even after the admin ran
+	# `zpool clear`. The checksum errors a scrub repairs already surface as live
+	# device CKSUM counts (sev 1, cleared via `zpool clear` once investigated),
+	# so re-flagging them here adds nothing and only creates the stuck-yellow bug.
+	ssev = (scan_val ~ /resilver in progress/) ? 2 : 0
+	printf "scan\t%d\t%s\t%s\n", ssev, graw, "scan: " graw
+}
+')"
+
+# --- 3. Diff against the last-known per-entity state (edge detection +
+# checksum-climb escalation), decide what to log, and compute worst severity.
+# ENTITY_STATE_FILE format: entity<TAB>sev<TAB>raw  (one line per entity, no
+# header). Missing file -> everything treated as previously-unseen (sev 0).
+PREV_FILE="$ENTITY_STATE_FILE"
+[ -f "$PREV_FILE" ] || PREV_FILE=/dev/null
+
+# NOTE: prev-state is loaded via an explicit getline in BEGIN (not the classic
+# "FNR==NR" two-file trick) -- FNR==NR silently breaks here because the prev
+# file is legitimately empty on the very first run (fresh install / no prior
+# state), which leaves NR at 0 after that "file" and makes FNR==NR true again
+# on the FIRST line of the real data, misrouting every current-cycle entity
+# into the prev-state branch instead of ever being classified.
+DECISIONS="$(printf '%s\n' "$CURRENT" | awk -F'\t' -v prevfile="$PREV_FILE" '
+BEGIN {
+	while ((getline pline < prevfile) > 0) {
+		split(pline, pf0, "\t")
+		prev_sev[pf0[1]] = pf0[2] + 0
+		prev_raw[pf0[1]] = pf0[3]
+	}
+	close(prevfile)
+}
+{
+	entity = $1; sev = $2 + 0; raw = $3; msg = $4
+	final_sev = sev
+	if ((entity ~ /^dev:/ || entity ~ /^vdev:/) && (entity in prev_raw)) {
+		np = split(prev_raw[entity], pf, ":")
+		nc = split(raw, cf, ":")
+		if (np >= 4 && nc >= 4) {
+			pck = pf[4] + 0; cck = cf[4] + 0
+			# Only an already-nonzero count that keeps climbing is "rising"
+			# (2); a first appearance (prev 0 -> nonzero, or no prior
+			# record at all) is "isolated" (parser already gave it 1).
+			if (pck > 0 && cck > pck && final_sev < 2) final_sev = 2
+		}
+	}
+	old_sev = (entity in prev_sev) ? prev_sev[entity] : 0
+	if (final_sev > old_sev) {
+		print "LOG\t" final_sev "\t" msg
+	}
+	print "STATE\t" entity "\t" final_sev "\t" raw
+	if (final_sev > worst) worst = final_sev
+}
+END { print "WORST\t" (worst + 0) }
+'
+)"
+
+WORST="$(printf '%s\n' "$DECISIONS" | awk -F'\t' '$1=="WORST"{print $2}')"
+[ -n "$WORST" ] || WORST=0
+
+# --- 4. Append log edges (one whole line per printf, O_APPEND, tab-separated,
+# matching poll.lua's parse_ts + tab-split contract exactly).
+printf '%s\n' "$DECISIONS" | awk -F'\t' '$1=="LOG"{print}' | while IFS='	' read -r _tag sev msg; do
+	ts="$(date +%s.%N)"
+	append_health_line "$LOG_FILE" "$ts" "$sev" "zpool" "$msg"
+done
+
+# --- 5. Rewrite the per-entity state file (temp+rename, atomic, PID-unique
+# temp name so concurrent runs never clobber each other).
+STATE_TMP="$ENTITY_STATE_FILE.$PID_TAG.tmp"
+if printf '%s\n' "$DECISIONS" | awk -F'\t' '$1=="STATE"{print $2"\t"$3"\t"$4}' > "$STATE_TMP"; then
+	mv -f "$STATE_TMP" "$ENTITY_STATE_FILE"
+else
+	# Write failed (e.g. disk full) -- keep the last good state file rather than
+	# clobbering it with an empty/partial one, and drop the orphan temp.
+	rm -f "$STATE_TMP"
+fi
+
+# --- 6. Publish heartbeat + active level together, same cycle, both
+# temp+rename in the same directory (atomic, no cross-device rename).
+HB_TMP="$HB_FILE.$PID_TAG.tmp"
+date +%s > "$HB_TMP" && mv -f "$HB_TMP" "$HB_FILE"
+
+ACTIVE_TMP="$ACTIVE_FILE.$PID_TAG.tmp"
+printf '%s\n' "$WORST" > "$ACTIVE_TMP" && mv -f "$ACTIVE_TMP" "$ACTIVE_FILE"
+
+# --- 7. Pool-state annunciator (POOL_STATE_PLAN.md, Phase 1). Additive and
+# separate from the health-events pipeline above (steps 2-6): a second, small
+# awk over the STATUS_TXT already captured in step 1 -- never a second `zpool
+# status` call, and deliberately NOT routed through CURRENT/DECISIONS (see the
+# plan's "Never route the token through CURRENT/DECISIONS"). Publishes a
+# token-only file; all display wording lives in poll.lua (Phase 2, built and
+# deployed). First match wins, worst first, per the plan's token ladder. The
+# "missing" token (branch 2) is published above, on the query-failure path
+# only -- it never reaches this point.
+TOKEN="$(printf '%s\n' "$STATUS_TXT" | awk '
+function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+/^[ \t]*state:/ { v = $0; sub(/^[ \t]*state:[ \t]*/, "", v); pool_state = trim(v); next }
+/^[ \t]*scan:/  { v = $0; sub(/^[ \t]*scan:[ \t]*/,  "", v); scan_val   = trim(v); next }
+END {
+	if (pool_state == "SUSPENDED")                           { print "suspended"; exit }
+	if (pool_state == "FAULTED" || pool_state == "UNAVAIL")  { print "faulted";   exit }
+	if (scan_val ~ /resilver in progress/)                   { print "resilver"; exit }
+	if (pool_state == "DEGRADED")                            { print "degraded"; exit }
+	if (scan_val ~ /error scrub in progress/)                { print "errorscrub"; exit }
+	if (scan_val ~ /scrub in progress/)                      { print "scrub";    exit }
+	if (scan_val ~ /scrub paused/)                            { print "paused";   exit }
+	if (pool_state == "ONLINE")                               { print "online";   exit }
+	print "unknown"
+}
+')"
+
+# Never publish an empty token. awk's END always prints one of the ladder
+# branches, so this only fires if awk itself failed to run -- in which case
+# "unknown" is the honest answer, and an empty `state=` would be a field the
+# reader has to guess about.
+[ -n "$TOKEN" ] || TOKEN=unknown
+
+# --- 7b. Phase 4 (POOL_STATE_PLAN.md): live scan percentage. Additive,
+# separate match over the same STATUS_TXT -- never a second `zpool status`
+# call. The percentage text ("NN.NN% done") is not on the `scan:` line the
+# TOKEN ladder above already captured; it sits on an indented continuation
+# line below it, so this needs its own match across the whole status text.
+#
+# Gated on the already-resolved TOKEN, not re-derived from the percentage
+# match: a *paused* scrub also prints a "% done" figure (observed as
+# "0B repaired, 100.00% done" while scan: read "scrub paused since ..."), so
+# matching the text alone would mis-attach a percentage to "paused". poll.lua
+# independently ignores pct for any token other than scrub/resilver -- this
+# is the feeder-side half of that same two-gate guarantee, so a later change
+# to either side alone cannot resurrect the bug.
+#
+# "% done" is NOT unique to scrub/resilver. Verified against the strings in
+# this box's zpool binary (zfs-2.3.2), four operations print one:
+#
+#   scrub        "%s repaired, %.2f%% done"
+#   resilver     "%s resilvered, %.2f%% done"
+#   error scrub  "%.2f%% done, issued I/O for %llu error blocks"
+#   removal      "%s copied out of %s at %s/s, %.2f%% done"
+#   expansion    "%s / %s copied at %s/s, %.2f%% done"
+#
+# An unanchored match takes whichever comes FIRST in the text, so a removal or
+# a raidz expansion running alongside a scrub would publish ITS percentage
+# under the scrub token. Rather than rely on the section order (which is not
+# guaranteed and was not verified), match the specific line forms. The two
+# accepted alternatives below cannot match the removal or expansion lines,
+# whose percentage is preceded by "copied ... at <rate>," not by "repaired,"
+# / "resilvered," and is not followed by ", issued I/O for".
+#
+# The error-scrub form is accepted deliberately: `zpool scrub -e` gets its own
+# TOKEN ("errorscrub", its own ladder branch above "scrub" because the plain
+# branch would otherwise match it as a substring) and shows its progress the
+# same way a full scrub does. Per zpool-scrub(8) an error scrub cannot run
+# alongside a regular scrub or a resilver, nor start while a regular scrub is
+# paused -- so these branches can never be live at the same time.
+#
+# The line-form test is a gate only; the extraction below is unchanged.
+PCT=""
+case "$TOKEN" in
+	scrub|resilver|errorscrub)
+		PCT="$(printf '%s\n' "$STATUS_TXT" | awk '
+		/(repaired|resilvered), [0-9]+\.[0-9]+% done/ ||
+		/[0-9]+\.[0-9]+% done, issued I\/O for/ {
+			if (match($0, /[0-9]+\.[0-9]+% done/)) {
+				s = substr($0, RSTART, RLENGTH)
+				sub(/%.*/, "", s)    # "22.35"
+				sub(/\..*/, "", s)   # "22" -- truncate to whole number, never round
+				print s
+				exit
+			}
+		}
+		')"
+		;;
+esac
+
+if [ -n "$PCT" ]; then
+	CONTENT="$(printf 'ts=%s\nstate=%s\npct=%s\n' "$(date +%s)" "$TOKEN" "$PCT")"
+else
+	CONTENT="$(printf 'ts=%s\nstate=%s\n' "$(date +%s)" "$TOKEN")"
+fi
+
+POOL_STATE_TMP="$POOL_STATE_FILE.$PID_TAG.tmp"
+if printf '%s\n' "$CONTENT" > "$POOL_STATE_TMP"; then
+	mv -f "$POOL_STATE_TMP" "$POOL_STATE_FILE"
+else
+	rm -f "$POOL_STATE_TMP"
+fi
+
+# --- 8. Maintenance counter: last completed scrub (MAINT_COUNTER_PLAN.md,
+# Phase 1). Publishes $STATE_DIR/maint-scrub: `ts=<epoch this check ran>`,
+# `scrub_ts=<epoch of the last completed scrub>` (field omitted if none is
+# recorded yet). Read-only -- only `zpool history -i` on the same $POOL
+# already queried in step 1 -- and additive: runs LAST, after steps 2-7, and
+# every path below is guarded so nothing here can change this feeder's exit
+# status or disturb steps 2-6's outputs (Phase 1 verification row 14). There
+# is no `set -e` in this script, so an ordinary nonzero command status here
+# already cannot abort it; the guards below exist to stop `set -u` from ever
+# seeing an unset variable, and to make sure a failed/partial read leaves the
+# published file untouched rather than corrupt.
+#
+# Read cadence: only re-read if the published file is absent, or its own
+# mtime is more than an hour old (the plan's "Read cadence" -- `zpool
+# history -i` is ~8ms but the value it produces moves at most weekly, so
+# gating avoids 1440 invocations/day to observe ~4 changes/month). Every
+# successful `zpool history -i` (whether or not it finds a completed scrub)
+# refreshes `ts`, which is what re-arms this gate for another hour -- a
+# *failed* read must NOT refresh it, or a wedged pool would look "just
+# checked" forever.
+MAINT_SCRUB_FILE="$STATE_DIR/maint-scrub"
+MAINT_SCRUB_MAX_AGE=3600
+
+MAINT_NEED_READ=1
+if [ -f "$MAINT_SCRUB_FILE" ]; then
+	MAINT_MTIME="$(date -r "$MAINT_SCRUB_FILE" +%s 2>/dev/null)" || MAINT_MTIME=""
+	MAINT_NOW_GATE="$(date +%s 2>/dev/null)" || MAINT_NOW_GATE=""
+	if [ -n "$MAINT_MTIME" ] && [ -n "$MAINT_NOW_GATE" ]; then
+		MAINT_AGE=$(( MAINT_NOW_GATE - MAINT_MTIME ))
+		if [ "$MAINT_AGE" -ge 0 ] && [ "$MAINT_AGE" -lt "$MAINT_SCRUB_MAX_AGE" ]; then
+			MAINT_NEED_READ=0
+		fi
+	fi
+fi
+
+if [ "$MAINT_NEED_READ" -eq 1 ]; then
+	# Carry forward any already-recorded scrub epoch before doing anything
+	# else -- monotonic guard (MAINT_COUNTER_PLAN.md "scrub_ts is monotonic":
+	# set it, never clear it, never move it backwards).
+	MAINT_OLD_SCRUB_TS=""
+	if [ -f "$MAINT_SCRUB_FILE" ]; then
+		MAINT_OLD_SCRUB_TS="$(awk -F= '$1=="scrub_ts"{print $2}' "$MAINT_SCRUB_FILE" 2>/dev/null)" || MAINT_OLD_SCRUB_TS=""
+	fi
+	# Validate any candidate epoch before trusting it. A value failing ANY of
+	# these counts as ABSENT, not as a competitor in the comparison below
+	# (MAINT_COUNTER_PLAN.md rows 15-16). Three separate failure modes, all of
+	# which otherwise become PERMANENT because the monotonic rule keeps the
+	# stored value:
+	#   1. not a plain integer -- `[ "$new" -gt "abc" ]` ERRORS, and `[`
+	#      reports an error as false, so the garbage wins and the panel reads
+	#      N/A forever while scrubs keep completing.
+	#   2. more than 10 digits -- a real epoch is 10 digits until year 2286;
+	#      a longer one overflows 64-bit arithmetic in `[ ]`, which errors,
+	#      which again reads as false and keeps the garbage.
+	#   3. more than a day in the future -- real clock skew (an NTP step
+	#      landing between feeder beats) is seconds to minutes; a value days
+	#      or years ahead is corruption. This one is the dangerous direction:
+	#      the reader clamps a future epoch to `0d`, so a corrupt far-future
+	#      value would show a permanently GREEN "scrubbed today".
+	# `case` and `${#var}` are builtins: no fork.
+	MAINT_NOW_CHK="$(date +%s 2>/dev/null)" || MAINT_NOW_CHK=0
+	case "$MAINT_OLD_SCRUB_TS" in
+		''|*[!0-9]*) MAINT_OLD_SCRUB_TS="" ;;
+	esac
+	if [ "${#MAINT_OLD_SCRUB_TS}" -gt 10 ]; then
+		MAINT_OLD_SCRUB_TS=""
+	fi
+	if [ -n "$MAINT_OLD_SCRUB_TS" ] && [ "$MAINT_NOW_CHK" -gt 0 ] &&
+	   [ "$MAINT_OLD_SCRUB_TS" -gt "$(( MAINT_NOW_CHK + 86400 ))" ]; then
+		MAINT_OLD_SCRUB_TS=""
+	fi
+
+	MAINT_HIST_TXT="$(timeout 25 zpool history -i "$POOL" 2>/dev/null)"
+	MAINT_HIST_RC=$?
+
+	if [ "$MAINT_HIST_RC" -eq 0 ] && [ -n "$MAINT_HIST_TXT" ]; then
+		# Classify: the last completed scan whose governing "scan setup"
+		# carried func=1 (scrub). A resilver (func=2) or a cancelled scan
+		# must never be picked up -- see the plan's "Data sources / Last
+		# scrub" for the full rationale. Do NOT name the tracking variable
+		# `func` -- it is an awk reserved word and dies with a parse error.
+		MAINT_RAW_TS="$(printf '%s\n' "$MAINT_HIST_TXT" | awk '
+		/scan setup/     { sf = 0; if (match($0, /func=[0-9]+/))
+		                     sf = substr($0, RSTART+5, RLENGTH-5) + 0
+		                   next }
+		/scan cancelled/ { sf = 0; next }
+		/scan done/      { if (sf == 1) last = $1
+		                   sf = 0; next }
+		END { if (last != "") print last }
+		' 2>/dev/null)"
+
+		MAINT_NEW_SCRUB_TS=""
+		if [ -n "$MAINT_RAW_TS" ]; then
+			# History prints "2026-07-17.00:37:39" -- `date -d` rejects the
+			# dot; replace it with a space (there is exactly one, the time
+			# uses colons). Local time -- no `-u`, matching `zpool status`.
+			MAINT_NEW_SCRUB_TS="$(date -d "$(printf '%s' "$MAINT_RAW_TS" | tr '.' ' ')" +%s 2>/dev/null)" || MAINT_NEW_SCRUB_TS=""
+		fi
+
+		# Same validation as the stored value above -- history is not immune:
+		# if the system clock was wrong when the scrub ran, ZFS recorded that
+		# wrong time, and a far-future epoch from here would stick just as
+		# permanently. Reject rather than publish it.
+		case "$MAINT_NEW_SCRUB_TS" in
+			''|*[!0-9]*) MAINT_NEW_SCRUB_TS="" ;;
+		esac
+		if [ "${#MAINT_NEW_SCRUB_TS}" -gt 10 ]; then
+			MAINT_NEW_SCRUB_TS=""
+		fi
+		if [ -n "$MAINT_NEW_SCRUB_TS" ] && [ "$MAINT_NOW_CHK" -gt 0 ] &&
+		   [ "$MAINT_NEW_SCRUB_TS" -gt "$(( MAINT_NOW_CHK + 86400 ))" ]; then
+			MAINT_NEW_SCRUB_TS=""
+		fi
+
+		MAINT_FINAL_SCRUB_TS="$MAINT_OLD_SCRUB_TS"
+		if [ -n "$MAINT_NEW_SCRUB_TS" ]; then
+			if [ -z "$MAINT_OLD_SCRUB_TS" ] || [ "$MAINT_NEW_SCRUB_TS" -gt "$MAINT_OLD_SCRUB_TS" ] 2>/dev/null; then
+				MAINT_FINAL_SCRUB_TS="$MAINT_NEW_SCRUB_TS"
+			fi
+		fi
+
+		MAINT_WRITE_NOW="$(date +%s 2>/dev/null)" || MAINT_WRITE_NOW=""
+		if [ -n "$MAINT_WRITE_NOW" ]; then
+			if [ -n "$MAINT_FINAL_SCRUB_TS" ]; then
+				MAINT_CONTENT="$(printf 'ts=%s\nscrub_ts=%s\n' "$MAINT_WRITE_NOW" "$MAINT_FINAL_SCRUB_TS")"
+			else
+				MAINT_CONTENT="$(printf 'ts=%s\n' "$MAINT_WRITE_NOW")"
+			fi
+			MAINT_TMP="$MAINT_SCRUB_FILE.$PID_TAG.tmp"
+			if printf '%s\n' "$MAINT_CONTENT" > "$MAINT_TMP" 2>/dev/null; then
+				mv -f "$MAINT_TMP" "$MAINT_SCRUB_FILE" 2>/dev/null || rm -f "$MAINT_TMP" 2>/dev/null
+			else
+				rm -f "$MAINT_TMP" 2>/dev/null
+			fi
+		fi
+	fi
+	# else: `zpool history -i` failed, timed out, or produced no output --
+	# leave the published file exactly as it is, including `ts` -- a scrub
+	# that happened, happened, and a transient read failure must not erase
+	# it, nor reset the one-hour gate to "just checked" (MAINT_COUNTER_PLAN.md
+	# "zpool history -i fails ... leave the existing file untouched").
+fi
+
+exit 0

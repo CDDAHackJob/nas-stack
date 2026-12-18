@@ -1,0 +1,806 @@
+#!/bin/sh
+# nas-feed-smart -- Phase 2 SMART feeder for the status panel's health-events
+# counter. Watches physical SMART health for the 8 `vault` HDDs, classifies
+# worst severity 0-3 per EVENTS_COUNTER_PLAN.md's rubric (SMART slice), logs
+# EDGES to health-events.log, and publishes a live severity level + heartbeat
+# every cycle whose no-wake power-mode gate ran successfully. poll.lua (the
+# reader side, already deployed) consumes all three; this script never
+# touches poll.lua, nas-panel.conf, or EXPECTED_FEEDERS.
+#
+# SPIN-DOWN SAFETY (the whole reason this feeder exists and is careful):
+# the 8 pool HDDs park after 1800s idle via hd-idle. `smartctl -a` (or a bare
+# -H/-A) SPINS A PARKED DRIVE UP. Every single smartctl invocation in this
+# script MUST carry `-n standby` (CHECK POWER MODE): it reports a parked
+# drive (exit 2, output contains "STANDBY", no "Power mode" line -- verified
+# on this hardware 2026-07-17, all 8 drives currently parked) WITHOUT waking
+# it, and only actually runs the requested health/attribute read when the
+# drive is already awake. One call (`smartctl -n standby -H -A -l selftest
+# <dev>`) serves as BOTH the gate and the read (health+attributes+self-test
+# log together, landing 2) -- there is never a follow-up call for a parked
+# drive, so "every call is -n standby-gated" holds trivially, and the
+# self-test log read never wakes a parked drive either: the gate fires
+# before any of -H/-A/-l selftest is attempted.
+#
+# Feeder contract (EVENTS_COUNTER_PLAN.md, "Feeder contract summary"):
+#   1) source name = "smart" (already registered in poll.lua's
+#      EXPECTED_FEEDERS at age 1800s; not touched here).
+#   2) classify worst severity 0-3 per drive (rubric below).
+#   3) log edges only, one line per per-drive transition/escalation, via a
+#      per-drive last-state file (own state, not poll.lua's).
+#   4) append `ts \t sev \t source \t message` as ONE line via `>>`.
+#   5) heartbeat every cycle whose gate ran successfully (temp+rename) --
+#      including a cycle where EVERY drive is parked (SMART_FEEDER_TESTS.md
+#      C1/C3): an idle archive must not grey the panel forever. Withheld ONLY
+#      when the gate itself can't be run/parsed for some drive (can't tell
+#      power mode -- genuinely unknown, not "parked").
+#   6) active level published the same cycle as the heartbeat.
+#   7) run as root; runtime NTPSynchronized gate (After=time-sync.target is
+#      inert on this box -- see clock-gate block 0a below); logrotate
+#      already covers the shared health-events.log (no new stanza needed).
+#
+# Severity rubric (this feeder's slice, SMART_FEEDER_TESTS.md):
+#   0 - healthy: overall-health PASSED, watched attributes nominal (0).
+#   1 - YELLOW: Reallocated_Sector_Ct first-seen nonzero (isolated; the drive
+#       already remapped it -- historical, not actively unresolved).
+#   2 - ORANGE: Current_Pending_Sector / Offline_Uncorrectable nonzero (these
+#       ARE an active, unresolved condition, so any nonzero counts as past
+#       threshold immediately -- unlike Reallocated_Sector_Ct they do not get
+#       an "isolated" grace tier); OR Reallocated_Sector_Ct climbing cycle
+#       over cycle (edge-vs-static, mirrors the zpool cksum-climb logic: first
+#       appearance = 1, a count that keeps climbing = 2); OR attribute 187
+#       Reported_Uncorrect first-seen nonzero.
+#   3 - RED: SMART overall-health self-assessment FAILED, or any attribute's
+#       WHEN_FAILED column reports FAILING_NOW (a critical attribute past its
+#       own vendor threshold); OR attribute 187 climbing cycle over cycle.
+#
+# Attribute 187 (Reported_Uncorrect) rates ONE TIER ABOVE Reallocated_Sector_Ct
+# at both the first-seen and the climbing step, and the reason is the
+# difference between a repair and a loss. A reallocated sector is the drive
+# FIXING itself: the data survived, it moved, the host never noticed. A 187 is
+# the drive GIVING UP -- an uncorrectable read that ECC could not recover and
+# that was reported to the host, so ZFS saw bad data. It is also the only
+# PERSISTENT record of that event: Current_Pending_Sector shows the same
+# failure but only while the sector is pending, and clears the moment anything
+# writes over it, so without 187 an uncorrectable read can pass through this
+# feeder leaving no trace at all. All eight drives read 187 = 0 as of
+# 2026-07-28, so nothing here fires on the current fleet; it is built for what
+# these drives do next, and for replacements, which arrive with unknown
+# history and may well arrive already nonzero. Attributes 188 and 189 were
+# evaluated for this slot at the same time and REJECTED -- see the rejection
+# note above the attribute-match block below before proposing either again.
+#   A parked drive is SKIPPED: not read, not re-logged, last-known severity
+#   stands (SMART_FEEDER_TESTS.md A2/A3).
+#
+# MAINTENANCE_SPEC.md folding (landing 2, 2026-07-22 -- "Smart-feeder changes"):
+#   - drive list widened `ata-ST*` -> `ata-*` (still `*-part*`-excluded); an
+#     expected-drive-COUNT is asserted separately (own state file, sev-2 event
+#     on a CHANGED mismatch, never nonzero exit -- see the drive-count block
+#     below list_drives()).
+#   - `-l selftest` folded into the one existing no-wake call; the newest
+#     entry's signature is dedup'd per drive (feed-smart.state) and, on a
+#     signature change from a KNOWN prior value, a completed Extended test
+#     stamps a wall-clock date for MAINT_COUNTER_PLAN.md's `Last DskChk`
+#     counter -- and a completed-with-failure result also logs sev 3.
+
+set -u
+
+STATE_DIR="${NAS_STATE_DIR:-/var/lib/nas-conky}"
+HB_FILE="$STATE_DIR/heartbeats/smart"
+ACTIVE_FILE="$STATE_DIR/active/smart"
+LOG_FILE="$STATE_DIR/health-events.log"
+ENTITY_STATE_FILE="$STATE_DIR/feed-smart.state"
+# Drive-COUNT baseline -- deliberately NOT feed-smart.state (that file is
+# rebuilt from scratch every cycle from the current enumeration, so a
+# baseline kept there would be self-referential and could never mismatch).
+DRIVECOUNT_FILE="$STATE_DIR/feed-smart.drivecount"
+# Last-known rows for drives ABSENT from this cycle's enumeration, in the
+# same column layout as feed-smart.state. feed-smart.state holds only drives
+# enumerated THIS cycle (nas-fanctl, poll.lua and the Last-DskChk block all
+# depend on that), so without this file a drive that drops out for even one
+# cycle -- a reseat, a boot with a sled not pushed home -- comes back as a
+# first observation: no Last-DskChk date, its realloc/187 baselines re-logged.
+# The entity name is the by-id name, which carries model + serial, so a row
+# here is only ever restored onto the SAME physical drive. Read only by this
+# script; rows are dropped from it the moment their drive is enumerated again.
+DEPARTED_FILE="$STATE_DIR/feed-smart.departed"
+# Last DskChk aggregate for MAINT_COUNTER_PLAN.md Phase 2 -- published every
+# post-gate cycle (see step 5b), never cached, recomputed from the entity
+# state file each time.
+MAINT_DSKCHK_FILE="$STATE_DIR/maint-dskchk"
+# Override point for tests: point this at a shim script (or first-on-PATH
+# fake `smartctl`) that logs its full argv and emits fixtures. Never used to
+# bypass `-n standby` -- the flag is baked into the one call site below.
+SMARTCTL="${NAS_SMARTCTL:-smartctl}"
+PID_TAG="$$.$(date +%s%N 2>/dev/null || date +%s)"
+
+# Guarantee our own output directories. STATE_DIR is overridable
+# (NAS_STATE_DIR) and this script is run by hand and by test harnesses as well
+# as by its timer, so it cannot assume some other unit provisioned these -- the
+# real tree's subdirs happen to be created by nas-conky.service's
+# StateDirectory=, which is a dependency this script should not have. Without
+# this, a missing subdir makes the heartbeat/active writes fail while the script
+# still exits 0: the panel greys with the cause buried in the journal.
+# `[ -d ]` is a shell builtin, so the normal case costs no fork.
+[ -d "$STATE_DIR/heartbeats" ] && [ -d "$STATE_DIR/active" ] || \
+	mkdir -p "$STATE_DIR/heartbeats" "$STATE_DIR/active"
+
+# BUG-074: the health-events log is shared by five writers (nas-feed-zpool,
+# nas-feed-smart, nas-maint, nas-maint-finalize, nas-backup) and is
+# rewritten in place by nas-maint's nightly archive step, which moves
+# acknowledged lines out. Every append and that rewrite hold one lock,
+# "<log>.lock", so no line can land in a copy the step has already read.
+# A lock that cannot be had (flock missing, lock file unopenable, held past
+# 10 s) never costs the event: the line is then appended without it.
+# DUPLICATED verbatim in all five writers; EVENTS_LOCK_TESTS.sh fails if the
+# copies drift. $1 = log path, $2..$5 = timestamp, severity, source, message.
+append_health_line() {
+	flock -w 10 -E 75 "$1.lock" sh -c \
+		'printf "%s\t%s\t%s\t%s\n" "$2" "$3" "$4" "$5" >> "$1"' \
+		_ "$1" "$2" "$3" "$4" "$5"
+	case $? in
+		0) return 0 ;;
+		66|75|126|127) ;;
+		*) return 1 ;;
+	esac
+	printf '%s\t%s\t%s\t%s\n' "$2" "$3" "$4" "$5" >> "$1"
+}
+
+# --- 0a. Clock gate (BUG-031) -- see nas-feed-zpool's identical block:
+# After=time-sync.target is inert on this box; this runtime check is the
+# real guard against stamping a pre-NTP epoch into health-events.log, the
+# heartbeat, and the dskchk_ts derivations. Declining withholds everything,
+# which is the correct "not trustworthy yet" boot-window behavior.
+if [ "$(timeout 10 timedatectl show -p NTPSynchronized --value 2>/dev/null)" != "yes" ]; then
+	echo "nas-feed-smart: declined, clock not NTP-synchronized" >&2
+	exit 0
+fi
+
+# --- 0. Drive list. Injectable for tests via NAS_SMART_DRIVES (a
+# whitespace/newline separated list of device paths or bare test tokens --
+# the shim doesn't care which). Real runs glob the by-id namespace directly
+# (chosen over parsing `zpool status`, so this feeder has zero dependency on
+# zpool/the pool being imported -- SMART health of a physical disk is
+# meaningful even if the pool itself is offline). by-id names are stable
+# across boots; sdX is not.
+list_drives() {
+	if [ -n "${NAS_SMART_DRIVES:-}" ]; then
+		# shellcheck disable=SC2086 # intentional word-splitting of the
+		# injected list; set -f guards against glob chars in a token.
+		set -f
+		for d in $NAS_SMART_DRIVES; do
+			[ -n "$d" ] && printf '%s\n' "$d"
+		done
+		set +f
+		return 0
+	fi
+	found=0
+	for f in /dev/disk/by-id/ata-*; do
+		case "$f" in *-part*) continue ;; esac
+		[ -e "$f" ] || continue
+		printf '%s\n' "$f"
+		found=1
+	done
+	[ "$found" -eq 1 ]
+}
+
+# --- 0b. Expected-drive-COUNT assertion (MAINTENANCE_SPEC.md checklist #2-5).
+# `list_drives`'s own success test is a boolean ("found >= 1 drive"), never a
+# count -- a 7-of-8 enumeration is an ordinary success by that test alone.
+# This is the general fix: it converts ANY enumeration shortfall (glob miss,
+# missing device node, whatever) from silent to loud, independent of
+# `-n standby`/smartctl succeeding for any individual drive -- so it runs
+# right after enumeration, before the awake/parked loop, and NEVER sets
+# GATE_FAILED or exits nonzero (that is reserved for the existing
+# can't-tell-power-mode withhold).
+#
+# Baseline lives in its own file (never feed-smart.state -- see above).
+# Bootstrap: no stored baseline -> seed with the CURRENT count and emit ONE
+# visible sev-1 "baseline set" event (never silent -- deploying while a
+# drive is unplugged/failed would otherwise bake in the wrong number
+# forever). Edge-dedup: re-emit the sev-2 mismatch only when the observed
+# count CHANGES from what was last reported; a persistent mismatch stays
+# silent after the first event, and returning to baseline (drive back, or
+# operator updates NAS_SMART_DRIVE_COUNT/the file) clears last_reported.
+#
+# NAS_SMART_DRIVE_COUNT, if set, seeds the baseline on a fresh bootstrap
+# ONLY (lets an operator declare the true expected count up front, e.g.
+# deploying while a replacement is mid-resilver) -- it never overrides an
+# already-seeded baseline; edit $DRIVECOUNT_FILE by hand for that.
+check_drive_count() {
+	drives_nl="$1"
+	cur_count=0
+	if [ -n "$drives_nl" ]; then
+		cur_count="$(printf '%s\n' "$drives_nl" | grep -c .)"
+	fi
+
+	baseline=""
+	last_reported=""
+	if [ -f "$DRIVECOUNT_FILE" ]; then
+		baseline="$(awk -F= '$1=="baseline"{print $2}' "$DRIVECOUNT_FILE" 2>/dev/null)" || baseline=""
+		last_reported="$(awk -F= '$1=="last_reported"{print $2}' "$DRIVECOUNT_FILE" 2>/dev/null)" || last_reported=""
+	fi
+	case "$baseline" in ''|*[!0-9]*) baseline="" ;; esac
+	case "$last_reported" in ''|*[!0-9]*) last_reported="" ;; esac
+
+	if [ -z "$baseline" ]; then
+		# First run ever (or a corrupt/unparseable file -- treated the same
+		# as absent, never as "0", so it can never mismatch on its own).
+		baseline="${NAS_SMART_DRIVE_COUNT:-$cur_count}"
+		last_reported="$baseline"
+		ts="$(date +%s.%N)"
+		append_health_line "$LOG_FILE" "$ts" 1 smart \
+			"drive count baseline set: $baseline"
+	elif [ "$cur_count" -eq "$baseline" ]; then
+		# Resolved (drive returned, or the baseline was corrected) --
+		# clear last_reported so a FUTURE mismatch re-fires.
+		last_reported="$baseline"
+	elif [ "$cur_count" -ne "$last_reported" ]; then
+		ts="$(date +%s.%N)"
+		append_health_line "$LOG_FILE" "$ts" 2 smart \
+			"drive count changed: expected $baseline, found $cur_count"
+		last_reported="$cur_count"
+	fi
+	# else: same mismatch as last cycle -- already reported, stay silent.
+
+	DC_TMP="$DRIVECOUNT_FILE.$PID_TAG.tmp"
+	if printf 'baseline=%s\nlast_reported=%s\n' "$baseline" "$last_reported" > "$DC_TMP"; then
+		mv -f "$DC_TMP" "$DRIVECOUNT_FILE"
+	else
+		rm -f "$DC_TMP"
+	fi
+}
+
+# --- 1. Classify one drive's `-n standby -H -A -l selftest` output into a
+# single record line. Never makes a second call -- STANDBY output lacks a
+# health section (or a self-test log) by construction, so the SKIP decision
+# and the CUR (fresh read) decision are both derived from this one
+# invocation's text; reading the self-test log never wakes a parked drive
+# because the `-n standby` gate fires before any log read.
+#   SKIP\t<entity>                                    -- parked, last-known stands
+#   BAD\t<entity>                                     -- gate un-parseable (real failure)
+#   CUR\t<entity>\t<sev>\t<health>:<realloc>:<pending>:<uncorr>:<ruc>\t<msg>\t<st_sig>\t<st_completed_ext>\t<st_fail>\t<temp>
+#
+# ruc is attribute 187 Reported_Uncorrect. It is appended INSIDE the existing
+# colon-joined field rather than as a new tab field, so every positional read
+# further down ($2-$9 in the DECISIONS pass, including $9 = temp) keeps its
+# meaning, and the published state file keeps columns 1-6 exactly where
+# nas-fanctl ($6) and nas-maint ($5) expect them.
+#
+# temp is the drive temperature in whole degrees C, or "-" if this drive
+# publishes no temperature attribute. It is APPENDED last so every existing
+# positional read ($2-$8 in the DECISIONS pass) keeps its meaning. Consumed by
+# nas-fanctl via the state file's column 6 (FAN_CONTROL_PLAN.md artifact 1).
+#
+# st_sig is the normalised newest self-test-log signature ("-" if no
+# self-test row was found at all -- safe default, same as any other
+# unrecognised case). st_completed_ext is 1 only for a completed `Extended
+# *` test (the only thing that stamps a `Last DskChk` date). st_fail is 1
+# only for a `Completed: <x> failure` result (the only thing that logs
+# sev 3 for a self-test result). Column positions in the ATA self-test log
+# are NOT used for Test_Description/Status (both contain spaces) -- matched
+# by substring instead, per MAINTENANCE_SPEC.md's parsing-trap note. The
+# trailing Remaining/LifeTime/LBA_of_first_error fields ARE safe to take
+# from the end of the line ($NF, $(NF-1)) since none of them ever contains
+# whitespace.
+classify_drive() {
+	ent="$1"
+	printf '%s\n' "$2" | awk -v ent="$ent" '
+		BEGIN { standby = 0; sawhealth = 0; health = ""; failflag = 0
+			realloc = 0; pending = 0; uncorr = 0; ruc = 0
+			st_sig = "-"; st_ext = 0; st_fail = 0
+			t_cel = ""; t_air = "" }
+		/STANDBY/ { standby = 1 }
+		/SLEEP/   { standby = 1 }
+		/overall-health self-assessment test result:/ {
+			sawhealth = 1
+			if ($0 ~ /FAILED/)      health = "FAILED"
+			else if ($0 ~ /PASSED/) health = "PASSED"
+			else                    health = "UNKNOWN"
+		}
+		# Attribute table rows: ID# NAME FLAG VALUE WORST THRESH TYPE
+		# UPDATED WHEN_FAILED RAW_VALUE -- ten whitespace fields under awk
+		# default field-splitting, first field numeric.
+		#
+		# NF >= 10, NOT == 10: a temperature row carries a RAW_VALUE with
+		# a trailing annotation ("38 (Min/Max 20/45)"), i.e. TWELVE fields,
+		# and would be skipped SILENTLY by an exact-count guard -- publishing
+		# no temperature ever, indistinguishable from drives that report none.
+		# $9/$10 keep their meaning either way, since the extra tokens land
+		# past $10. The added $2 test is not decoration: `-A -l selftest`
+		# emits no ATA error log today, but that log DOES contain numeric-led
+		# wide rows, so anyone adding `-l error` to the call site above would
+		# otherwise start parsing register dumps as attributes.
+		NF >= 10 && $1 ~ /^[0-9]+$/ && $2 ~ /^[A-Za-z]/ {
+			name = $2
+			raw = $10; sub(/[^0-9].*$/, "", raw)
+			if (raw == "") raw = 0
+			if ($9 == "FAILING_NOW") failflag = 1
+			if (name == "Reallocated_Sector_Ct")   realloc = raw + 0
+			if (name == "Current_Pending_Sector")  pending = raw + 0
+			if (name == "Offline_Uncorrectable")   uncorr  = raw + 0
+			# 187 is matched by ID, not by NAME like the three above.
+			# Deliberate: smartmontools calls it Reported_Uncorrect on
+			# these Seagates, but Reported_Uncorrectable_Errors on other
+			# vendors, and a drivedb preset can rename it at any update.
+			# The ID is fixed by the ATA attribute assignment and cannot
+			# drift. Do not "normalise" this to a name match.
+			if ($1 + 0 == 187)                     ruc = raw + 0
+			#
+			# REJECTED, verified 2026-07-28 -- do not add these:
+			#
+			# 188 Command_Timeout. Two independent reasons. (a) The raw is
+			# not a count, it is THREE 16-bit counters packed into the
+			# 48-bit field (0x0007_0007_0007 reads as 30065229831), so any
+			# naive nonzero or climb test on the whole value is meaningless.
+			# (b) Far worse, on this box it is not a drive signal at all:
+			# every one of the eight drives incremented it at the SAME
+			# timestamps (07-15 14:45:05, 07-17 01:00:52, 07-17 16:10:13,
+			# ...), which is a host-side event -- a bus reset or a park and
+			# wake cycle -- hitting the whole bus at once. One drive accrued
+			# exactly the same +7 as the healthy drives over that window, so
+			# it carries ZERO excess signal. Adding it would fire a climb
+			# event on all eight drives several times a week for something
+			# that is not a fault.
+			#
+			# 189 High_Fly_Writes. It is a genuine mechanical-abuse counter,
+			# but on this fleet it is STATIC: one drive read exactly 100
+			# for the entire smartd record (2025-12-30 to 2026-07-28) and
+			# another moved 389 to 391 in seven months. These are used
+			# drives, so the value is wear from a previous owner, and publishing
+			# inherited wear as a live level is precisely the permanent
+			# unclearable colour trap that EVENTS_COUNTER_PLAN.md warns
+			# about. Its normalised value is also just max(1, 100 - raw),
+			# confirmed against all five reporting drives, so it saturates
+			# at raw 99 and cannot distinguish 100 from 391.
+			# Both spellings are captured; 194 wins where a drive reports
+			# both. Which one these drives use is NOT verified in advance --
+			# deliberately, since checking would mean waking a parked drive.
+			# This works either way and confirms itself on the first spin-up.
+			if (name == "Temperature_Celsius")      t_cel = raw + 0
+			if (name == "Airflow_Temperature_Cel")  t_air = raw + 0
+		}
+		# Newest self-test-log entry only ("# 1" -- verified: entries are
+		# newest-first). $1 is literally "#" here, never numeric, so this
+		# can never collide with the NF==10 attribute-row pattern above.
+		/^#[ ]*1[ \t]/ {
+			line = $0
+			lo = tolower(line)
+			gsub(/_/, " ", lo)
+			if      (lo ~ /extended (offline|captive)/)   sttype = "Extended"
+			else if (lo ~ /short (offline|captive)/)      sttype = "Short"
+			else if (lo ~ /conveyance (offline|captive)/) sttype = "Conveyance"
+			else if (lo ~ /selective (offline|captive)/)  sttype = "Selective"
+			else if (lo ~ /vendor/)                       sttype = "Vendor"
+			else if (lo ~ /offline/)                      sttype = "Offline"
+			else                                          sttype = "Unknown"
+
+			if      (lo ~ /completed without error/)          sttext = "Completed without error"
+			else if (lo ~ /completed:.*read failure/)         sttext = "Completed: read failure"
+			else if (lo ~ /completed:.*servo.seek failure/)   sttext = "Completed: servo/seek failure"
+			else if (lo ~ /completed:.*electrical failure/)   sttext = "Completed: electrical failure"
+			else if (lo ~ /completed:.*handling damage/)      sttext = "Completed: handling damage??"
+			else if (lo ~ /completed:.*failure/)              sttext = "Completed: unknown failure"
+			else if (lo ~ /aborted by host/)                  sttext = "Aborted by host"
+			else if (lo ~ /aborted/)                          sttext = "Aborted (by user command)"
+			else if (lo ~ /interrupted.*host reset/)          sttext = "Interrupted (host reset)"
+			else if (lo ~ /interrupted/)                      sttext = "Interrupted"
+			else if (lo ~ /in progress/)                      sttext = "Self-test routine in progress"
+			else                                              sttext = "Unknown"
+
+			# Trailing single-token fields: Remaining%, LifeTime(hours),
+			# LBA_of_first_error -- last two are the other signature
+			# components (LifeTime wraps at 65536 so it is used only to
+			# detect a change, never as a clock; see MAINTENANCE_SPEC.md).
+			stlife = $(NF - 1)
+			stlba  = $NF
+
+			sig = sttext
+			gsub(/[ \t]+/, "_", sig)
+			st_sig = sig "|" stlba "|" stlife
+			st_ext  = (sttype == "Extended" && sttext ~ /^Completed/) ? 1 : 0
+			st_fail = (sttext ~ /^Completed:/) ? 1 : 0
+		}
+		END {
+			if (standby) { print "SKIP\t" ent; exit }
+			if (!sawhealth) { print "BAD\t" ent; exit }
+			# BASE severity, EXCLUDING the reallocated-sector count. A static /
+			# first-seen realloc is a one-time LOGGED edge (sev 1) that must NOT
+			# stick the live active level (else the panel is permanently yellow
+			# and unclearable while any drive has ever remapped a sector -- same
+			# trap as the zpool scrub-repaired case). A CLIMBING realloc is a live
+			# sev 2. Both need the PRIOR count, so realloc is scored in the
+			# DECISIONS pass below, not here. pending/uncorr ARE actively
+			# unresolved, so they stay live here.
+			#
+			# ruc (187) is scored in the DECISIONS pass for the SAME reason
+			# and by the same edge-vs-static rule, one tier higher: static or
+			# first-seen is a logged sev 2, climbing is a live sev 3. It is a
+			# cumulative counter, never a gauge, so a nonzero value inherited
+			# from a previous owner must not stick the live level any more
+			# than an inherited realloc count does.
+			sev = 0
+			if (health == "FAILED" || failflag) sev = 3
+			else if (pending > 0 || uncorr > 0) sev = 2
+			hnum = (health == "FAILED") ? 3 : 0
+			raw = hnum ":" realloc ":" pending ":" uncorr ":" ruc
+			msg = ent " health " health " realloc " realloc " pending " pending " uncorr " uncorr " ruc " ruc
+			temp = (t_cel != "") ? t_cel : ((t_air != "") ? t_air : "-")
+			printf "CUR\t%s\t%d\t%s\t%s\t%s\t%d\t%d\t%s\n", ent, sev, raw, msg, st_sig, st_ext, st_fail, temp
+		}
+	'
+}
+
+DRIVES="$(list_drives)"
+if [ -z "$DRIVES" ]; then
+	# Could not enumerate a single drive -- can't tell power mode for
+	# anything. Same "gate errors, can't tell" withhold as a BAD read.
+	exit 1
+fi
+
+RECORDS=""
+GATE_FAILED=0
+OLDIFS=$IFS
+IFS='
+'
+for drv in $DRIVES; do
+	[ -n "$drv" ] || continue
+	OUT="$(timeout 20 "$SMARTCTL" -n standby -H -A -l selftest "$drv" 2>&1)"
+	SRC=$?
+	ENT="${drv##*/}"
+	REC="$(classify_drive "$ENT" "$OUT")"
+	case "$REC" in
+		BAD*)
+			GATE_FAILED=1
+			# BUG-011: this exit path used to leave NOTHING anywhere --
+			# the journal showed a bare status=1/FAILURE with no drive
+			# name and no cause; timeout vs permission error vs vanished
+			# device were indistinguishable. Say which drive and why
+			# before withholding (systemd captures stderr).
+			if [ -z "$OUT" ]; then
+				echo "nas-feed-smart: GATE: $ENT produced NO output (smartctl rc=$SRC${SRC:+, rc=124 means the 20s timeout killed it}) -- withholding cycle" >&2
+			else
+				echo "nas-feed-smart: GATE: $ENT unparseable (smartctl rc=$SRC): $(printf '%s' "$OUT" | head -c 200)" >&2
+			fi
+			;;
+	esac
+	RECORDS="$RECORDS
+$REC"
+done
+IFS=$OLDIFS
+
+if [ "$GATE_FAILED" -eq 1 ]; then
+	# Withhold beat + active + log + state on purpose -- we genuinely
+	# cannot tell power mode for at least one drive this cycle. Do NOT
+	# touch any published file (SMART_FEEDER_TESTS.md C3). The drive-count
+	# assertion below is deliberately POST-gate too, for the same reason --
+	# a genuinely-unknown cycle publishes nothing at all, not even the count.
+	# (BUG-009's all-8-grey + fans-to-max blast radius is this documented
+	# withhold doing its job LOUDLY; narrowing it to per-drive is a
+	# contract change tracked separately, not slipped in here.)
+	exit 1
+fi
+
+# --- 1b. Expected-drive-COUNT assertion (MAINTENANCE_SPEC.md checklist
+# #2-5), run only once the cycle is known-good (post-gate, see above).
+check_drive_count "$DRIVES"
+
+# --- 2. Diff against last-known per-drive state (edge detection +
+# reallocated-climb escalation), decide what to log, compute worst severity.
+# Mirrors nas-feed-zpool's DECISIONS pass exactly (same architecture,
+# SMART's per-drive entity in place of zpool's per-vdev/device entity).
+PREV_FILE="$ENTITY_STATE_FILE"
+[ -f "$PREV_FILE" ] || PREV_FILE=/dev/null
+DEPART_PREV="$DEPARTED_FILE"
+[ -f "$DEPART_PREV" ] || DEPART_PREV=/dev/null
+
+DECISIONS="$(printf '%s\n' "$RECORDS" | awk -F'\t' -v prevfile="$PREV_FILE" -v departfile="$DEPART_PREV" -v now="$(date +%s)" '
+BEGIN {
+	# Departed rows load FIRST so that a row in feed-smart.state (the newer
+	# observation) overwrites them if an entity is somehow in both. A drive
+	# returning after a dropout therefore resumes from its last-known row
+	# instead of reading as a first observation.
+	load_prev(departfile)
+	load_prev(prevfile)
+}
+function load_prev(file,    pline, n, pf0, nsub, a) {
+	# Per-drive prior state. Line: entity \t logsev \t activesev:realloc:pending:uncorr:ruc
+	# [\t signature \t date_epoch] -- the last two fields are new (self-test
+	# signature + Last-DskChk date); a legacy 3-field row (NF < 4 fields, i.e.
+	# split() returns fewer than 5 -- MAINTENANCE_SPEC.md checklist #11) has
+	# neither, and that IS "no stored signature", i.e. a first observation.
+	#   logsev    = severity we last LOGGED at (edge-dedup: only log a RISE).
+	#   activesev = severity we last published to the LIVE level. A parked drive
+	#               holds this via SKIP; a static-realloc drive stores 0 here, so
+	#               a worn-but-stable drive never keeps the panel yellow while
+	#               parked. logsev and activesev DIVERGE for a static realloc
+	#               (log 1, active 0) -- that divergence is the whole fix.
+	while ((getline pline < file) > 0) {
+		if (pline == "") continue
+		n = split(pline, pf0, "\t")
+		prev_row[pf0[1]] = pline
+		prev_logsev[pf0[1]] = pf0[2] + 0
+		nsub = split(pf0[3], a, ":")
+		prev_active[pf0[1]] = a[1] + 0
+		prev_realloc[pf0[1]] = a[2] + 0
+		prev_ruc[pf0[1]] = a[5] + 0
+		# prev_has_ruc is NOT redundant with (entity in prev_ruc), and the
+		# difference is the whole upgrade path. Every row parsed here lands
+		# in prev_ruc, including a row written before 187 tracking existed,
+		# where a[5] is absent and awk scores it 0. Testing membership alone
+		# would therefore read "this drive was at 187 = 0 last cycle" for
+		# every pre-upgrade row, so a drive that has quietly carried an
+		# inherited 187 = 7 for years would look like it just rose 0 -> 7 on
+		# the first cycle after deploy and fire a sev-3 live alarm for
+		# deterioration nobody observed. The subfield COUNT is the only
+		# honest discriminator: fewer than 5 means this feeder has never
+		# recorded a 187 for this drive, so the next read is a baseline.
+		prev_has_ruc[pf0[1]] = (nsub >= 5) ? 1 : 0
+		if (n >= 5) {
+			prev_sig[pf0[1]]  = pf0[4]
+			prev_date[pf0[1]] = pf0[5]
+		} else {
+			prev_sig[pf0[1]]  = "-"
+			prev_date[pf0[1]] = "-"
+		}
+	}
+	close(file)
+}
+{
+	if (NF < 2 || $1 == "") next
+	mode = $1
+	if (mode == "SKIP" || mode == "CUR") seen[$2] = 1
+	if (mode == "SKIP") {
+		entity = $2
+		ls = (entity in prev_logsev) ? prev_logsev[entity] : 0
+		as = (entity in prev_active) ? prev_active[entity] : 0
+		rl = (entity in prev_realloc) ? prev_realloc[entity] : 0
+		ru = (entity in prev_ruc) ? prev_ruc[entity] : 0
+		sg = (entity in prev_sig)  ? prev_sig[entity]  : "-"
+		dt = (entity in prev_date) ? prev_date[entity] : "-"
+		# Carry forward unchanged; contribute the LAST-KNOWN active level (0 for
+		# a static-realloc drive -> no sticky yellow; 2 if it was climbing when
+		# last awake -> holds). The signature/date MUST be re-emitted here too --
+		# omitting them on a parked cycle silently wipes them (checklist #9): the
+		# next awake read would then see no stored signature, misclassify it as
+		# a first observation, and stamp no date, forever.
+		# TEMPERATURE IS THE ONE FIELD THAT MUST **NOT** BE CARRIED FORWARD.
+		# Every other field above is re-emitted precisely because a parked
+		# drive keeps its last-known value. Temperature is different: a
+		# parked drive has no current temperature, and republishing the last
+		# one tells nas-fanctl the bay is hot while it is idle and cooling,
+		# holding the fans at 180 for as long as the drive stays parked (the
+		# "Case 1" defect in FAN_CONTROL_PLAN.md). "-" means parked -- fanctl
+		# excludes it from the max, and an all-"-" file means every drive is
+		# parked, which is the floor. Do NOT "fix" this to match the lines
+		# above.
+		#
+		# This does NOT contradict the panel showing a dimmed last-known temp
+		# for a parked drive (verified 2026-07-28): neither poll.lua nor the
+		# conf reads this file. The HDD rows in the conf are ${lua temp hddN}
+		# only, and poll.lua reads the drivetemp hwmon nodes itself, caching
+		# them in hddtemps. The two paths answer different questions -- "what
+		# temperature was this drive" (last-known is right) versus "how much
+		# cooling does the bay need now" (last-known is wrong).
+		#
+		# THE COUNTER-VS-GAUGE RULE, and the reason this print mixes carried
+		# and zeroed fields in one line. rl and ru are cumulative COUNTERS:
+		# they only ever rise, and the climb detector below compares this
+		# cycle against the stored prior, so a parked cycle MUST re-emit
+		# them or the prior is destroyed. pending and uncorr are GAUGES of a
+		# live condition, and a parked drive has no live condition, so they
+		# are correctly written as literal zeros. Temperature is the third
+		# case, explained above.
+		#
+		# Zeroing ru instead of carrying it fires a PERMANENT FALSE RED.
+		# Measured, not reasoned: a build patched to write ":0" here was run
+		# through park, wake, park, wake with 187 held at a CONSTANT 7, and
+		# every wake published active sev 3. The reason is that the rise test
+		# below keys on prev_has_ruc (the subfield COUNT), not on a nonzero
+		# prior -- a zeroed-but-present subfield is a valid prior of 0, so an
+		# unchanged 7 reads as a fresh 0 -> 7 climb on every single wake.
+		# With hd-idle parking these drives after 30 minutes that is the
+		# normal state of the pool, so the panel would sit red forever and
+		# re-fire on each cycle, which is exactly the unclearable-colour trap
+		# EVENTS_COUNTER_PLAN.md exists to prevent.
+		#
+		# Note this is the OPPOSITE failure from the one the equivalent bug
+		# would cause under the realloc-style test (a silently dead alarm).
+		# Do not reason about which way this breaks -- two consecutive AWAKE
+		# reads pass either way, so any test for this path MUST park the
+		# drive between the two reads (SMART_FEEDER_TESTS.md H8).
+		#
+		# ...and the subfield is OMITTED ENTIRELY, not written as 0, for a
+		# drive this feeder has never actually read. The whole point of
+		# prev_has_ruc is that "no 187 recorded" and "187 recorded as 0" are
+		# different states, and writing a placeholder 0 here would collapse
+		# them: a parked cycle would promote a 4-subfield row to a 5-subfield
+		# row carrying a FABRICATED prior of 0, before any drive had been
+		# read even once. The next awake read of a drive carrying an
+		# inherited 187 would then score as a 0 -> N climb and fire a false
+		# sev 3. That is not hypothetical on this box -- hd-idle parks these
+		# drives after 30 minutes, so the first post-deploy cycle is normally
+		# all-SKIP, and a REPLACEMENT drive installed into a parked pool hits
+		# it on day one, which is exactly when its inherited 187 is unknown.
+		# Omitting keeps the row at 4 subfields and the baseline intact.
+		rk = ((entity in prev_has_ruc) && prev_has_ruc[entity]) ? 1 : 0
+		ruf = rk ? (":" ru) : ""
+		print "STATE\t" entity "\t" ls "\t" as ":" rl ":0:0" ruf "\t" sg "\t" dt "\t-"
+		if (as > worst) worst = as
+		next
+	}
+	if (mode == "CUR") {
+		entity = $2; base_sev = $3 + 0; raw = $4; msg = $5
+		st_sig = $6; st_ext = $7 + 0; st_fail = $8 + 0
+		# Fresh read this cycle: publish the temperature as-is. "-" here means
+		# the drive reports no temperature attribute at all, NOT that it is
+		# parked -- a parked drive never reaches this branch (it is SKIP).
+		# Both cases are excluded from the fanctl max, correct for both.
+		temp = ($9 == "") ? "-" : $9
+		split(raw, cf, ":")
+		c_realloc = cf[2] + 0; c_pending = cf[3] + 0; c_uncorr = cf[4] + 0
+		c_ruc = cf[5] + 0
+		p_realloc = (entity in prev_realloc) ? prev_realloc[entity] : 0
+		p_ruc = (entity in prev_ruc) ? prev_ruc[entity] : 0
+		# CLIMBING (an already-nonzero count still rising) = live sev 2. A static
+		# / first-seen count contributes 0 to the ACTIVE level but 1 to the LOG
+		# (one-time, clearable edge -- the "watch this drive" note).
+		climbing = (p_realloc > 0 && c_realloc > p_realloc)
+		# 187 uses a DELIBERATELY DIFFERENT rise test from realloc above, and
+		# the asymmetry is the point. realloc gates on p_realloc > 0, so a
+		# drive going 0 -> nonzero reads as first-seen, not as a climb. That
+		# is defensible for a remap: the drive found a latent defect and
+		# FIXED it, and on used drives the first nonzero is usually just the
+		# moment we started looking. It is NOT defensible for 187. A drive
+		# that read 0 under our own observation and now reads nonzero has
+		# lost data while we were watching -- the single most alarming thing
+		# this feeder can see -- and scoring that as a quiet first-seen edge
+		# would bury it.
+		#
+		# So the discriminator is not "was the prior nonzero" but "do we HAVE
+		# a prior at all". prev_has_ruc is set only when this feeder actually
+		# recorded a 187 for this drive on an earlier cycle. If it did, ANY
+		# increase is a live sev 3, including 0 -> 1. If it did not, this is
+		# a baseline observation of unknown inherited history: log it once at
+		# sev 2 and publish no live level.
+		#
+		# Do not "harmonise" this with the realloc test above. They answer
+		# different questions and the divergence is deliberate.
+		ruc_known = (entity in prev_ruc) && prev_has_ruc[entity]
+		ruc_rose  = (ruc_known && c_ruc > p_ruc)
+		active_sev = base_sev
+		if (climbing && active_sev < 2) active_sev = 2
+		if (ruc_rose && active_sev < 3) active_sev = 3
+		log_sev = active_sev
+		if (c_realloc > 0 && log_sev < 1) log_sev = 1
+		if (c_ruc > 0 && log_sev < 2) log_sev = 2
+		old_logsev = (entity in prev_logsev) ? prev_logsev[entity] : 0
+		if (log_sev > old_logsev) print "LOG\t" log_sev "\t" msg
+
+		# --- self-test signature / Last-DskChk date (MAINTENANCE_SPEC.md
+		# "Record the completion DATE of a long test"). Detect a CHANGE, never
+		# absolute time (LifeTime(hours) wraps at 65536 on these drives).
+		p_sig = (entity in prev_sig)  ? prev_sig[entity]  : "-"
+		p_date = (entity in prev_date) ? prev_date[entity] : "-"
+		new_sig = p_sig; new_date = p_date
+		if (st_sig != "-" && st_sig != p_sig) {
+			new_sig = st_sig
+			first_obs = (p_sig == "-")
+			# FIRST observation of a drive stamps NO date -- these are USED
+			# drives; a years-old pre-existing entry must never render as `0d`.
+			# Absorb it as the baseline silently. Only a signature changing
+			# from a KNOWN prior value stamps `now`.
+			if (!first_obs && st_ext == 1) new_date = now
+			# A completed self-test FAILURE is reported as its own sev-3 edge,
+			# independent of log_sev/old_logsev above (a distinct dedup axis,
+			# keyed on the signature, not on a severity level).
+			if (st_fail == 1) print "LOG\t3\t" entity " long self-test result: " st_sig
+		}
+
+		print "STATE\t" entity "\t" log_sev "\t" active_sev ":" c_realloc ":" c_pending ":" c_uncorr ":" c_ruc "\t" new_sig "\t" new_date "\t" temp
+		if (active_sev > worst) worst = active_sev
+		next
+	}
+}
+END {
+	print "WORST\t" (worst + 0)
+	# Every known drive not enumerated this cycle keeps its last-known row.
+	for (e in prev_row) if (!(e in seen)) print "DEPART\t" prev_row[e]
+}
+')"
+
+WORST="$(printf '%s\n' "$DECISIONS" | awk -F'\t' '$1=="WORST"{print $2}')"
+[ -n "$WORST" ] || WORST=0
+
+# --- 3. Append log edges (one whole line per printf, O_APPEND, tab-separated,
+# matching poll.lua's parse_ts + tab-split contract exactly).
+printf '%s\n' "$DECISIONS" | awk -F'\t' '$1=="LOG"{print}' | while IFS='	' read -r _tag sev msg; do
+	ts="$(date +%s.%N)"
+	append_health_line "$LOG_FILE" "$ts" "$sev" "smart" "$msg"
+done
+
+# --- 4. Rewrite the per-drive state file (temp+rename, atomic, PID-unique
+# temp so concurrent runs never clobber each other). The STATE marker
+# occupies $1, so the row's SIX payload fields are $2-$7 -- the signature,
+# date and temperature ($5/$6/$7) MUST be included here too
+# (MAINTENANCE_SPEC.md checklist #10): they are computed and carried through
+# the DECISIONS pass above, but a hardcoded shorter print here would silently
+# discard them at the very last step, the hardest form of this bug to see.
+# Published file columns: entity, logsev, active:realloc:pending:uncorr:ruc,
+# signature, dskchk_date, temperature. Column 5 stays the date -- nas-maint
+# and this script's own Last-DskChk block both read it as an epoch, so
+# temperature is APPENDED at 6 and never inserted before it. Attribute 187
+# (ruc) was added 2026-07-28 INSIDE column 3 for the same reason inverted:
+# growing a colon-joined field costs no column position, so fanctl ($6) and
+# nas-maint ($5) never had to be touched. Any future counter belongs there
+# too, appended at the END of the subfield list -- prev_has_ruc in the
+# DECISIONS pass keys off the subfield COUNT to detect pre-upgrade rows, and
+# inserting a subfield in the middle would silently shift every prior value.
+STATE_TMP="$ENTITY_STATE_FILE.$PID_TAG.tmp"
+if printf '%s\n' "$DECISIONS" | awk -F'\t' '$1=="STATE"{print $2"\t"$3"\t"$4"\t"$5"\t"$6"\t"$7}' > "$STATE_TMP"; then
+	mv -f "$STATE_TMP" "$ENTITY_STATE_FILE"
+else
+	rm -f "$STATE_TMP"
+fi
+# Absent drives' last-known rows (see DEPARTED_FILE). Written every cycle,
+# empty when every known drive is present, same temp+rename as above.
+DEPART_TMP="$DEPARTED_FILE.$PID_TAG.tmp"
+if printf '%s\n' "$DECISIONS" | awk '/^DEPART\t/{sub(/^DEPART\t/, ""); print}' > "$DEPART_TMP"; then
+	mv -f "$DEPART_TMP" "$DEPARTED_FILE"
+else
+	rm -f "$DEPART_TMP"
+fi
+
+# --- 4b. Publish the Last-DskChk aggregate (MAINT_COUNTER_PLAN.md Phase 2's
+# data source) EVERY post-gate cycle, unconditionally -- never chained to a
+# signature-change branch above. dskchk_cov depends on drive MEMBERSHIP
+# (today's enumeration), which can change with no test event anywhere (a
+# drive dies and is replaced -- the new drive's first read is a first
+# observation, not a signature change, and the old drive's disappearance
+# fires nothing), so triggering the write on test results alone would leave
+# a membership-dependent field stale. Recomputed from the entity state file
+# just rewritten above, which -- by construction -- holds exactly one row
+# per drive in this cycle's $DRIVES (list_drives()'s own enumeration, not a
+# hardcoded 8), so "current state file" already IS "current enumeration".
+DSKCHK_COV="none"
+DSKCHK_TS=""
+if [ -f "$ENTITY_STATE_FILE" ]; then
+	DSKCHK_OUT="$(awk -F'\t' '
+		{ n++
+		  if ($5 != "" && $5 != "-") {
+			r++; d = $5 + 0
+			if (!have || d < oldest) { oldest = d; have = 1 }
+		  }
+		}
+		END {
+			if (n == 0 || r == 0) { print "none"; print ""; exit }
+			if (r < n)            { print "partial"; print ""; exit }
+			print "full"; print oldest
+		}' "$ENTITY_STATE_FILE" 2>/dev/null)"
+	DSKCHK_COV="$(printf '%s\n' "$DSKCHK_OUT" | sed -n '1p')"
+	DSKCHK_TS="$(printf '%s\n' "$DSKCHK_OUT" | sed -n '2p')"
+	case "$DSKCHK_COV" in full|partial|none) ;; *) DSKCHK_COV="none"; DSKCHK_TS="" ;; esac
+fi
+
+if [ "$DSKCHK_COV" = "full" ] && [ -n "$DSKCHK_TS" ]; then
+	DSKCHK_CONTENT="$(printf 'ts=%s\ndskchk_ts=%s\ndskchk_cov=%s\n' "$(date +%s)" "$DSKCHK_TS" "$DSKCHK_COV")"
+else
+	DSKCHK_CONTENT="$(printf 'ts=%s\ndskchk_cov=%s\n' "$(date +%s)" "$DSKCHK_COV")"
+fi
+DSKCHK_TMP="$MAINT_DSKCHK_FILE.$PID_TAG.tmp"
+if printf '%s\n' "$DSKCHK_CONTENT" > "$DSKCHK_TMP"; then
+	mv -f "$DSKCHK_TMP" "$MAINT_DSKCHK_FILE"
+else
+	rm -f "$DSKCHK_TMP"
+fi
+
+# --- 5. Publish heartbeat + active level together, same cycle, both
+# temp+rename in the same directory. Reached ONLY when every drive's gate
+# resolved to SKIP or CUR this cycle -- including all-SKIP (every drive
+# parked), which is the make-or-break idle-archive case.
+HB_TMP="$HB_FILE.$PID_TAG.tmp"
+date +%s > "$HB_TMP" && mv -f "$HB_TMP" "$HB_FILE"
+
+ACTIVE_TMP="$ACTIVE_FILE.$PID_TAG.tmp"
+printf '%s\n' "$WORST" > "$ACTIVE_TMP" && mv -f "$ACTIVE_TMP" "$ACTIVE_FILE"
+
+exit 0

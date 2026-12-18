@@ -1,0 +1,32 @@
+[Unit]
+Description=Copy the Xvfb framebuffer to the USB status panel (/dev/fb1)
+Documentation=file:///usr/src/beadadrm-1.0/README.provenance
+Requires=nas-xvfb.service
+After=nas-xvfb.service
+# Backstop only -- see [Service] Restart= comment. StartLimit* lives in [Unit],
+# not [Service]; putting it in [Service] is a silent no-op systemd just ignores.
+StartLimitIntervalSec=60
+StartLimitBurst=20
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/nas-fbcopy
+# The panel is USB hotplug: unplugging it removes /dev/fbN. nas-fbcopy itself
+# catches the write failure and loops waiting for the fbdev to reappear (by
+# name -- a reconnect can land on a different fbN) -- it does NOT exit on
+# unplug, so recovery does not depend on this Restart= stanza at all. That is
+# deliberate: a physical reseat can bounce the connector through several rapid
+# disconnect/reconnects, and relying on process-crash-then-restart risked
+# tripping systemd's default StartLimitBurst=5/StartLimitIntervalSec=10s and
+# leaving the unit permanently failed until a manual restart. Restart=always
+# stays only as a backstop for a genuinely unexpected crash; StartLimitBurst is
+# raised below so that backstop doesn't have the same trap.
+#
+# Xvfb and conky are deliberately separate units, so they keep running across a
+# panel unplug too -- conky never loses its X connection and the panel resumes
+# with current content the moment nas-fbcopy reopens the fbdev.
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

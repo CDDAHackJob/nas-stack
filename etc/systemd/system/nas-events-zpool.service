@@ -1,0 +1,14 @@
+[Unit]
+Description=zpool health-events feeder for the status panel counter (Phase 2)
+# Pool must be imported before `zpool status vault` means anything, and the
+# wall clock must be sane before we stamp any event ts (see the plan's Clock
+# assumption -- a pre-sync clock must never land in health-events.log).
+Wants=zfs-import.target
+After=zfs-import.target time-sync.target
+
+[Service]
+Type=oneshot
+# Read-only: only `zpool status` (see nas-feed-zpool). Needs root for
+# consistency with the other nas-* units and the future smart feeder, which
+# does need root for smartctl.
+ExecStart=/usr/local/bin/nas-feed-zpool

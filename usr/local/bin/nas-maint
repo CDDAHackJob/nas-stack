@@ -1,0 +1,3079 @@
+#!/bin/sh
+# nas-maint -- `vault` maintenance orchestrator.
+#
+# Batches short self-test (weekly) / scrub (monthly) / long self-test
+# (quarterly) into one nightly candidate window, per MAINTENANCE_SPEC.md.
+# Anchored-with-tolerance scheduling (blocker question 2): a nominal
+# calendar schedule exists independently of what has run; a run satisfies
+# an anchor if it lands inside that anchor's tolerance window. Intent
+# (this script's own state under /var/lib/nas-maint/) is kept strictly
+# separate from observation (zpool history, drive self-test logs) --
+# authority item 1 in the spec's blocker.
+#
+# Owns the `suspend`/`skip`/`run`/`status`/`log`/`ack`/`replace` operator subcommands
+# as well as the nightly service entrypoint (`scheduled-run`).
+#
+# THIS FILE IMPLEMENTS ARTIFACT 1 ONLY (landing 1). It does not depend on
+# nas-feed-smart's not-yet-shipped per-drive date recording (artifact 3,
+# landing 2) -- see the "BUILDER'S NOTE" comments below for the two places
+# that matters and how this script stays self-contained without it.
+
+set -u
+
+# ---------------------------------------------------------------------
+# Overridable externals -- bare-name defaults, the feeders' idiom
+# (nas-feed-smart:63). Never hardcode an absolute path: it is what makes
+# every row of the test plan runnable (fakes on PATH), and what makes the
+# `-c`/`-t`/`-n standby` safety gates a real test seam rather than a false
+# sense of one.
+# ---------------------------------------------------------------------
+ZPOOL="${NAS_ZPOOL:-zpool}"
+SMARTCTL="${NAS_SMARTCTL:-smartctl}"
+SYSTEMCTL="${NAS_SYSTEMCTL:-systemctl}"
+TIMEDATECTL="${NAS_TIMEDATECTL:-timedatectl}"
+# Not one of the four the spec names explicitly, but the same rule
+# ("every external binary MUST be invoked through an overridable
+# variable") applies on its face -- BUILDER'S JUDGEMENT CALL, see report.
+SYSTEMD_NOTIFY="${NAS_SYSTEMD_NOTIFY:-systemd-notify}"
+TIMEOUT_BIN="${NAS_TIMEOUT:-timeout}"
+
+POOL="${NAS_POOL:-vault}"
+
+MAINT_DIR="${NAS_MAINT_STATE_DIR:-/var/lib/nas-maint}"
+STATE_DIR="${NAS_STATE_DIR:-/var/lib/nas-conky}"   # same variable the feeders honour
+# Feeder-published per-drive SMART state. Read-only here, and this is the
+# ALLOWED direction (the state-layout ban is conky/feeder -> /var/lib/nas-maint,
+# not the reverse). Column 5 is the completed-Extended date, "-" when unstamped.
+FEED_SMART_STATE="$STATE_DIR/feed-smart.state"
+
+# /var/lib/nas-maint/ has no other creator -- this guard is not optional
+# (see "On-disk state layout"). StateDirectory=nas-maint on the unit is a
+# second layer only; this is the authoritative one because
+# NAS_MAINT_STATE_DIR is overridable and hand/harness runs get no unit.
+[ -d "$MAINT_DIR" ] || mkdir -p "$MAINT_DIR"
+
+STATE_FILE="$MAINT_DIR/state"
+
+RUN_LOCK_FILE="$MAINT_DIR/.run.lock"     # whole-run flock (wrinkle #4 item 4)
+STATE_LOCK_FILE="$MAINT_DIR/.state.lock" # brief per-write flock (On-disk state layout)
+# These two must NEVER share a file/fd -- reusing the whole-run lock for a
+# state write would block every suspend/skip/run for the duration of a scrub.
+
+LOG_FILE="$STATE_DIR/health-events.log"
+HEARTBEAT_FILE="$STATE_DIR/heartbeats/maint"
+EVENTS_ACK_FILE="$STATE_DIR/events-ack"
+# The other two thirds of the annunciator ack protocol, read/written by
+# `ack` below (renamed from the standalone `clear-events` 2026-08-08).
+# poll.lua PUBLISHES events-status (the resolved zone) and CONSUMES
+# events-clear-request; this script only reads the former and writes the
+# latter, so the push-not-pull direction is unchanged -- writing into
+# $STATE_DIR is the same direction as HEARTBEAT_FILE above, and nothing
+# here reads /var/lib/nas-maint from the panel side.
+EVENTS_CLEAR_FLAG="$STATE_DIR/events-clear-request"
+EVENTS_STATUS_FILE="$STATE_DIR/events-status"
+# BUG-074 archive step (archive_health_events). Acknowledged lines move from
+# the live log to this file; logrotate rotates THIS file, never the live log.
+EVENTS_ARCHIVE_FILE="$STATE_DIR/health-events.archive"
+# Unacked bytes the live log may hold before the oldest unacked lines are
+# condensed. Half of poll.lua's EVENTS_READ_CAP (262144), so a day of new
+# lines before the next nightly run cannot push a counted line out of the
+# panel's read window. Change both together.
+EVENTS_KEEP_CAP="${NAS_EVENTS_KEEP_CAP:-131072}"
+case "$EVENTS_KEEP_CAP" in ''|*[!0-9]*) EVENTS_KEEP_CAP=131072 ;; esac
+[ "$EVENTS_KEEP_CAP" -ge 4096 ] 2>/dev/null || EVENTS_KEEP_CAP=4096
+DSKCHK_FILE="$STATE_DIR/maint-dskchk"
+# TIMER_PLAN.md item 2 -- the fourth instance of the maint-scrub/maint-dskchk/
+# pool-state key=value published-fact idiom. Written by publish_maint_idle()/
+# publish_maint_active() below; poll.lua only ever reads it (push-not-pull,
+# cross-cutting SETTLED section).
+MAINT_NEXT_FILE="$STATE_DIR/maint-next"
+
+# These three MUST stay on tmpfs (/run) in production: they answer "is a run in
+# progress right now", so a reboot MUST clear them. Do NOT move them under
+# MAINT_DIR to make testing easier -- a sentinel surviving a reboot would make
+# finalize report a false "did not complete cleanly" on the next boot.
+# NAS_RUN_DIR exists only so a fixture run can isolate itself; found 2026-07-22
+# when a scratch-state-dir test still wrote /run/nas-maint.success on the host.
+RUN_DIR="${NAS_RUN_DIR:-/run}"
+RUN_SENTINEL="$RUN_DIR/nas-maint.running"
+SUCCESS_MARKER="$RUN_DIR/nas-maint.success"
+CURRENT_PHASE_FILE="$RUN_DIR/nas-maint.current-phase"
+
+# Guard our own heartbeat subdirectory, exactly as both feeders do
+# (found+fixed live 2026-07-18; nas-maint inherits it verbatim).
+[ -d "$STATE_DIR/heartbeats" ] || mkdir -p "$STATE_DIR/heartbeats"
+
+PID_TAG="$$.$(date +%s%N 2>/dev/null || date +%s)"
+
+DAY=86400
+HOUR=3600
+
+# Tolerance widths -- six named constants in ONE place, never inlined at
+# each comparison (blocker question 2).
+SHORT_EARLY_D=1
+SHORT_LATE_D=3
+SCRUB_EARLY_D=5
+SCRUB_LATE_D=10
+LONG_EARLY_D=21
+LONG_LATE_D=14
+
+SUSPEND_CAP_H=24
+
+RETRY_CAP=3          # cross-night N=3 (wrinkle #4 item 4)
+SHORT_RETRY_MAX=2
+LONG_RETRY_MAX=1
+
+CORRUPT_FUTURE_SLACK=$((24 * HOUR))
+
+# Absolute run bound -- MUST match the unit's TimeoutStartSec. Provisional
+# (47h) per the spec; used here only to gate whether a long retry can fit.
+TIMEOUT_START_SEC=$((47 * 3600))
+
+POLL_INTERVAL="${NAS_POLL_INTERVAL:-60}"     # seconds; a cache read of `zpool status`/`smartctl -c`
+STALL_CYCLES=30      # ~30 min of no percent-remaining movement = a stall
+
+STATE_VERSION=2
+
+# ---------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------
+
+journal_log() {
+	# Forensic-only line, never health-events. logger(1) if present.
+	logger -t nas-maint -- "$1" 2>/dev/null || printf 'nas-maint: %s\n' "$1" >&2
+}
+
+# BUG-074: the health-events log is shared by five writers (nas-feed-zpool,
+# nas-feed-smart, nas-maint, nas-maint-finalize, nas-backup) and is
+# rewritten in place by nas-maint's nightly archive step, which moves
+# acknowledged lines out. Every append and that rewrite hold one lock,
+# "<log>.lock", so no line can land in a copy the step has already read.
+# A lock that cannot be had (flock missing, lock file unopenable, held past
+# 10 s) never costs the event: the line is then appended without it.
+# DUPLICATED verbatim in all five writers; EVENTS_LOCK_TESTS.sh fails if the
+# copies drift. $1 = log path, $2..$5 = timestamp, severity, source, message.
+append_health_line() {
+	flock -w 10 -E 75 "$1.lock" sh -c \
+		'printf "%s\t%s\t%s\t%s\n" "$2" "$3" "$4" "$5" >> "$1"' \
+		_ "$1" "$2" "$3" "$4" "$5"
+	case $? in
+		0) return 0 ;;
+		66|75|126|127) ;;
+		*) return 1 ;;
+	esac
+	printf '%s\t%s\t%s\t%s\n' "$2" "$3" "$4" "$5" >> "$1"
+}
+
+log_event() {
+	# $1 = severity 1/2/3, $2 = message. Tab-separated, ONE printf per line
+	# (O_APPEND atomicity against a concurrent feeder), under the log lock
+	# (append_health_line above). source is always "maint" here.
+	sev="$1"; msg="$2"
+	ts="$(date +%s.%N)"
+	append_health_line "$LOG_FILE" "$ts" "$sev" "maint" "$msg" 2>/dev/null \
+		|| journal_log "could not append health-events line: $msg"
+}
+
+# THE GUARD IS PER-ENTRY-POINT, NOT PER-STEP (corrected 2026-07-22, "step 0
+# declines on an unsynchronized clock" + command requirement 0). Every path
+# that can WRITE STATE must assert this -- not just service_main's step
+# 0.1. Shared here because it now has FOUR call sites: the service entry
+# point and each of suspend/skip/run, which all bootstrap-and-mutate.
+clock_synced() {
+	[ "$($TIMEOUT_BIN 10 "$TIMEDATECTL" show -p NTPSynchronized --value 2>/dev/null)" = "yes" ]
+}
+
+# BUG-072: service_main's bounded wait for the clock. 3600 s covers a
+# router and modem still coming back after a house power cut. Elapsed
+# time is counted in poll steps, never read from the clock -- the clock
+# is the thing that is untrusted and may jump when it syncs. Pings the
+# watchdog every step (the unit sets WatchdogSec=300). A bad override
+# falls back to the default rather than looping forever on a 0 step.
+CLOCK_WAIT_S="${NAS_CLOCK_WAIT:-3600}"
+CLOCK_POLL_S="${NAS_CLOCK_POLL:-10}"
+[ "$CLOCK_WAIT_S" -ge 0 ] 2>/dev/null || CLOCK_WAIT_S=3600
+[ "$CLOCK_POLL_S" -ge 1 ] 2>/dev/null || CLOCK_POLL_S=10
+
+wait_for_clock() {
+	clock_synced && return 0
+	journal_log "waiting for NTP sync, up to ${CLOCK_WAIT_S}s"
+	waited=0
+	while [ "$waited" -lt "$CLOCK_WAIT_S" ]; do
+		notify_watchdog
+		sleep "$CLOCK_POLL_S"
+		waited=$((waited + CLOCK_POLL_S))
+		if clock_synced; then
+			journal_log "clock NTP-synchronized after ~${waited}s wait"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# ---------------------------------------------------------------------
+# Date / anchor arithmetic. Every clock read goes through bare `date` (the
+# test seam), never an absolute path, never a shell builtin.
+# ---------------------------------------------------------------------
+
+now_epoch() { date +%s; }
+
+fmt_date() {
+	date -d "@$1" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "@$1"
+}
+
+# Epoch of 03:00 local on a given YYYY-MM-DD.
+epoch_for_date_0300() {
+	date -d "$1 03:00:00" +%s
+}
+
+# Epoch of 03:00 on the Sunday at-or-before the given epoch.
+last_sunday_epoch() {
+	ref="$1"
+	wd="$(date -d "@$ref" +%u)"   # 1=Mon .. 7=Sun
+	off=$wd; [ "$wd" = "7" ] && off=0
+	refdate="$(date -d "@$ref" +%Y-%m-%d)"
+	d="$(date -d "$refdate -$off days" +%Y-%m-%d)"
+	epoch_for_date_0300 "$d"
+}
+
+next_short_anchor_after() {
+	after="$1"
+	cur="$(last_sunday_epoch "$after")"
+	while [ "$cur" -le "$after" ]; do
+		# Next Sunday 03:00 by the calendar. cur + 7*DAY alone lands on
+		# 02:00 or 04:00 when a DST change falls inside the week; +12 h
+		# then snapping back to Sunday 03:00 is exact either way.
+		cur="$(last_sunday_epoch "$((cur + 7 * DAY + 12 * HOUR))")"
+	done
+	echo "$cur"
+}
+
+# YYYY-MM-DD of the n-th Sunday of $1-$2 (year, month).
+nth_sunday_of_month() {
+	y="$1"; m="$2"; n="$3"
+	wd="$(date -d "$y-$m-01" +%u)"
+	if [ "$wd" -eq 7 ]; then first=1; else first=$((7 - wd + 1)); fi
+	day=$((first + (n - 1) * 7))
+	date -d "$y-$m-01 +$((day - 1)) days" +%Y-%m-%d
+}
+
+scrub_candidate_anchor() {
+	now="$1"
+	y="$(date -d "@$now" +%Y)"; m="$(date -d "@$now" +%-m)"
+	ds="$(nth_sunday_of_month "$y" "$m" 1)"
+	ep="$(epoch_for_date_0300 "$ds")"
+	if [ "$ep" -le "$now" ]; then
+		echo "$ep"
+	else
+		pm="$(date -d "$y-$m-01 -1 month" +%Y-%m)"
+		py="${pm%-*}"; pmo="${pm#*-}"
+		ds="$(nth_sunday_of_month "$py" "$pmo" 1)"
+		epoch_for_date_0300 "$ds"
+	fi
+}
+
+next_scrub_anchor_after() {
+	after="$1"
+	y="$(date -d "@$after" +%Y)"; m="$(date -d "@$after" +%-m)"
+	i=0
+	while [ "$i" -lt 15 ]; do
+		ds="$(nth_sunday_of_month "$y" "$m" 1)"
+		ep="$(epoch_for_date_0300 "$ds")"
+		if [ "$ep" -gt "$after" ]; then echo "$ep"; return 0; fi
+		nm="$(date -d "$y-$m-01 +1 month" +%Y-%m)"
+		y="${nm%-*}"; m="${nm#*-}"
+		i=$((i + 1))
+	done
+}
+
+# Quarterly anchor: 3rd Sunday of Jan/Apr/Jul/Oct.
+long_candidate_anchor() {
+	now="$1"
+	y="$(date -d "@$now" +%Y)"
+	best=""
+	for qm in 1 4 7 10; do
+		ds="$(nth_sunday_of_month "$y" "$qm" 3)"
+		ep="$(epoch_for_date_0300 "$ds")"
+		if [ "$ep" -le "$now" ]; then
+			[ -z "$best" ] || [ "$ep" -gt "$best" ] && best="$ep"
+		fi
+	done
+	if [ -z "$best" ]; then
+		py=$((y - 1))
+		ds="$(nth_sunday_of_month "$py" 10 3)"
+		best="$(epoch_for_date_0300 "$ds")"
+	fi
+	echo "$best"
+}
+
+next_long_anchor_after() {
+	after="$1"
+	y="$(date -d "@$after" +%Y)"
+	i=0
+	while [ "$i" -lt 8 ]; do
+		for qm in 1 4 7 10; do
+			ds="$(nth_sunday_of_month "$y" "$qm" 3)"
+			ep="$(epoch_for_date_0300 "$ds")"
+			if [ "$ep" -gt "$after" ]; then echo "$ep"; return 0; fi
+		done
+		y=$((y + 1))
+		i=$((i + 1))
+	done
+}
+
+candidate_anchor_for() {
+	case "$1" in
+		short) last_sunday_epoch "$2" ;;
+		scrub) scrub_candidate_anchor "$2" ;;
+		long)  long_candidate_anchor "$2" ;;
+	esac
+}
+
+next_anchor_after() {
+	case "$1" in
+		short) next_short_anchor_after "$2" ;;
+		scrub) next_scrub_anchor_after "$2" ;;
+		long)  next_long_anchor_after "$2" ;;
+	esac
+}
+
+task_late_days() {
+	case "$1" in short) echo "$SHORT_LATE_D" ;; scrub) echo "$SCRUB_LATE_D" ;; long) echo "$LONG_LATE_D" ;; esac
+}
+task_early_days() {
+	case "$1" in short) echo "$SHORT_EARLY_D" ;; scrub) echo "$SCRUB_EARLY_D" ;; long) echo "$LONG_EARLY_D" ;; esac
+}
+
+# next-due date for a task: if its current candidate anchor is already
+# closed (last-closed >= candidate), the next occurrence; else the
+# candidate itself (still owed, or upcoming).
+next_due_for() {
+	task="$1"; now="$2"
+	candidate="$(candidate_anchor_for "$task" "$now")"
+	closed="$(task_anchor_ts "$task")"
+	if [ "$closed" -ge "$candidate" ]; then
+		# Step past every closed anchor: a short fulfilled early holds
+		# next Sunday as closed, so its next due is the Sunday after.
+		nd="$(next_anchor_after "$task" "$candidate")"
+		while [ -n "$nd" ] && [ "$closed" -ge "$nd" ]; do
+			nd="$(next_anchor_after "$task" "$nd")"
+		done
+		echo "$nd"
+	else
+		echo "$candidate"
+	fi
+}
+
+# ---------------------------------------------------------------------
+# State: single flock'd file, key/value lines, versioned. Loaded into
+# shell variables at the top of a run/command and rewritten in full by
+# commit_state(). Never mktemp -- "$FILE.$PID_TAG.tmp" + mv -f, and the
+# write is checked BEFORE the rename (On-disk state layout).
+# ---------------------------------------------------------------------
+
+state_lock_acquire() {
+	exec 8>"$STATE_LOCK_FILE"
+	flock 8
+}
+state_lock_release() {
+	flock -u 8 2>/dev/null
+	# NOTE: `exec N>&- 2>/dev/null` would redirect the CURRENT SHELL's
+	# stderr to /dev/null permanently (exec with only redirections applies
+	# them to the shell itself, not to a subcommand) -- that bug silently
+	# swallowed every later error/confirmation message in testing. Closing
+	# an fd we just opened ourselves cannot meaningfully fail, so no
+	# suppression is needed here.
+	exec 8>&-
+	:
+}
+
+acquire_run_lock() {
+	exec 7>"$RUN_LOCK_FILE"
+	flock -n 7
+}
+
+get_key() {
+	k="$1"; def="$2"
+	if [ -f "$STATE_FILE" ]; then
+		line="$(grep -m1 "^${k}: " "$STATE_FILE" 2>/dev/null)"
+		if [ -n "$line" ]; then
+			printf '%s\n' "${line#"${k}": }"
+			return 0
+		fi
+	fi
+	printf '%s\n' "$def"
+}
+
+STATE_UNPARSEABLE=0
+
+# Numeric validity guard for a stored state field: $1 = value as read,
+# $2 = the field's safe default. A non-numeric stored value (corruption, a
+# hand-edit) otherwise reaches a raw `[ "$v" -gt ... ]` or a $(( )) and
+# aborts the run mid-flight with `Illegal number` -- confirmed directly
+# under this box's /bin/sh (dash 0.5.12): `[ "garbage" -gt "123" ]` errors.
+# That is the one posture this script takes nowhere else; every other
+# unexpected input declines cleanly.
+#
+# Same shape as nas-backup's state_read guard (`''|*[!0-9]*)` -> safe
+# default), with two differences this script's own state forces:
+#   - a leading `-` is ACCEPTED. -1 is a legitimate stored anchor value
+#     ("never closed"), and is also what guard_backward() itself writes
+#     when it rejects a corrupt-future timestamp.
+#   - leading zeros are stripped through strip_lz(). FIRST_RUN_TS and
+#     DSKCHK_ESCALATED_TS reach $(( )), where dash reads `0900` as an
+#     invalid octal literal and errors -- the same trap strip_lz() exists
+#     for, so a bare [!0-9] check would leave a second crash path open.
+# Direction: every default here is the field's own uninitialised value, so
+# a rejected field reads exactly like a freshly seeded one. For an anchor
+# that means "not closed" (work owed -- an actuator erring toward doing the
+# work, not toward a false all-clear); for a suspend/forced/count field it
+# means "no deferral, no force, baseline unknown", and the hazard-3 gate
+# already treats an unknown baseline as UNKNOWN rather than CHANGED.
+guard_numeric() {
+	gn_v="$1"; gn_def="$2"; gn_sign=""
+	case "$gn_v" in -*) gn_sign="-"; gn_v="${gn_v#-}" ;; esac
+	case "$gn_v" in
+		''|*[!0-9]*) echo "$gn_def"; return 0 ;;
+	esac
+	gn_v="$(strip_lz "$gn_v")"
+	# All-digits is still not enough: a value wider than the shell's int64
+	# errors exactly like a non-numeric one (measured under dash 0.5.12,
+	# `[ 99999999999999999999 -gt 5 ]` -> "Illegal number"), and a
+	# [!0-9] check alone waves it straight through. 18 digits is inside
+	# int64 and ~30 billion years of epoch, so nothing legitimate is near
+	# it. Length-check AFTER strip_lz, or a zero-padded small number is
+	# rejected on its padding.
+	if [ "${#gn_v}" -gt 18 ]; then echo "$gn_def"; return 0; fi
+	echo "$gn_sign$gn_v"
+}
+
+# Corrupt-anchor guard (backward-looking fields only -- never
+# short_suspend_until/scrub_suspend_until/long_suspend_until, the one
+# legitimately future field, per "step 0 declines on an unsynchronized
+# clock"). $3 = the field's safe default, used for BOTH rejections: a
+# non-numeric value and a corrupt-future one are the same kind of finding,
+# so they land on the same fallback rather than on a sentinel that happens
+# to work for anchors only.
+guard_backward() {
+	val="$(guard_numeric "$1" "$3")"; now="$2"
+	if [ "$val" -gt "$((now + CORRUPT_FUTURE_SLACK))" ]; then
+		echo "$3"
+	else
+		echo "$val"
+	fi
+}
+
+# BUG-048: suspend_until is legitimately future -- exempt from
+# guard_backward -- but its legitimate MAXIMUM is exactly now +
+# SUSPEND_CAP_H (enforced at write). A corrupt/hand-edited value one digit
+# longer passed the bare numeric guard and suspended a task for centuries:
+# owed=0 every night, no event, no journal line, visible only in `status`.
+# Anything past the cap (plus slack) is corrupt: discard to 0 (not
+# suspended), the fail-toward-doing-the-work direction.
+guard_suspend() {
+	val="$(guard_numeric "$1" 0)"; now="$2"
+	if [ "$val" -gt "$((now + SUSPEND_CAP_H * 3600 + CORRUPT_FUTURE_SLACK))" ]; then
+		echo 0
+	else
+		echo "$val"
+	fi
+}
+
+load_state_fresh() {
+	now="$(now_epoch)"
+	if [ ! -f "$STATE_FILE" ]; then
+		STATE_UNPARSEABLE=0
+		FIRST_RUN_TS=-1
+		SHORT_ANCHOR_TS=-1; SHORT_DISP="seeded"; SHORT_SUSPEND_UNTIL=0; SHORT_FORCED=0; SHORT_FAIL_COUNT=0
+		SCRUB_ANCHOR_TS=-1; SCRUB_DISP="seeded"; SCRUB_SUSPEND_UNTIL=0; SCRUB_FORCED=0; SCRUB_FAIL_COUNT=0
+		LONG_ANCHOR_TS=-1; LONG_DISP="seeded"; LONG_SUSPEND_UNTIL=0; LONG_FORCED=0; LONG_FAIL_COUNT=0
+		DSKCHK_ESCALATED_TS=0
+		LONG_DRIVE_COUNT=0
+		RUN_STARTED=""
+		return 0
+	fi
+	ver="$(get_key version "")"
+	if [ "$ver" != "$STATE_VERSION" ]; then
+		STATE_UNPARSEABLE=1
+		return 0
+	fi
+	STATE_UNPARSEABLE=0
+	# Every numeric field below passes through exactly ONE guard --
+	# guard_backward() for the backward-looking timestamps (it validates
+	# numerically itself), guard_numeric() for the rest. The *_disp fields
+	# are deliberately unguarded: they are only ever string-compared
+	# (`= "skipped"`), so a corrupt value there cannot raise a shell error,
+	# and run_started likewise ("<epoch> tasks=<list>", tested only with -n).
+	FIRST_RUN_TS="$(guard_backward "$(get_key first_run_ts -1)" "$now" -1)"
+	# short's anchor may legitimately sit up to SHORT_EARLY_D ahead: a forced
+	# short inside the next Sunday's early window closes that Sunday
+	# (mark_task_result). The guard's horizon moves out by exactly that much
+	# (+1 h: a DST fall-back makes Saturday 03:00 -> Sunday 03:00 25 h).
+	SHORT_ANCHOR_TS="$(guard_backward "$(get_key short_anchor_ts -1)" "$((now + SHORT_EARLY_D * DAY + HOUR))" -1)"
+	SHORT_DISP="$(get_key short_disp seeded)"
+	SHORT_SUSPEND_UNTIL="$(guard_suspend "$(get_key short_suspend_until 0)" "$now")"
+	SHORT_FORCED="$(guard_numeric "$(get_key short_forced 0)" 0)"
+	SHORT_FAIL_COUNT="$(guard_numeric "$(get_key short_fail_count 0)" 0)"
+	SCRUB_ANCHOR_TS="$(guard_backward "$(get_key scrub_anchor_ts -1)" "$now" -1)"
+	SCRUB_DISP="$(get_key scrub_disp seeded)"
+	SCRUB_SUSPEND_UNTIL="$(guard_suspend "$(get_key scrub_suspend_until 0)" "$now")"
+	SCRUB_FORCED="$(guard_numeric "$(get_key scrub_forced 0)" 0)"
+	SCRUB_FAIL_COUNT="$(guard_numeric "$(get_key scrub_fail_count 0)" 0)"
+	LONG_ANCHOR_TS="$(guard_backward "$(get_key long_anchor_ts -1)" "$now" -1)"
+	LONG_DISP="$(get_key long_disp seeded)"
+	LONG_SUSPEND_UNTIL="$(guard_suspend "$(get_key long_suspend_until 0)" "$now")"
+	LONG_FORCED="$(guard_numeric "$(get_key long_forced 0)" 0)"
+	LONG_FAIL_COUNT="$(guard_numeric "$(get_key long_fail_count 0)" 0)"
+	DSKCHK_ESCALATED_TS="$(guard_backward "$(get_key dskchk_escalated_ts 0)" "$now" 0)"
+	LONG_DRIVE_COUNT="$(guard_numeric "$(get_key long_drive_count 0)" 0)"
+	rs="$(get_key run_started "")"
+	RUN_STARTED="$rs"
+}
+
+task_anchor_ts() { case "$1" in short) echo "$SHORT_ANCHOR_TS" ;; scrub) echo "$SCRUB_ANCHOR_TS" ;; long) echo "$LONG_ANCHOR_TS" ;; esac; }
+task_disp()      { case "$1" in short) echo "$SHORT_DISP" ;; scrub) echo "$SCRUB_DISP" ;; long) echo "$LONG_DISP" ;; esac; }
+task_suspend()   { case "$1" in short) echo "$SHORT_SUSPEND_UNTIL" ;; scrub) echo "$SCRUB_SUSPEND_UNTIL" ;; long) echo "$LONG_SUSPEND_UNTIL" ;; esac; }
+task_forced()    { case "$1" in short) echo "$SHORT_FORCED" ;; scrub) echo "$SCRUB_FORCED" ;; long) echo "$LONG_FORCED" ;; esac; }
+task_failcount() { case "$1" in short) echo "$SHORT_FAIL_COUNT" ;; scrub) echo "$SCRUB_FAIL_COUNT" ;; long) echo "$LONG_FAIL_COUNT" ;; esac; }
+
+set_task_anchor()   { case "$1" in short) SHORT_ANCHOR_TS="$2" ;; scrub) SCRUB_ANCHOR_TS="$2" ;; long) LONG_ANCHOR_TS="$2" ;; esac; }
+set_task_disp()     { case "$1" in short) SHORT_DISP="$2" ;; scrub) SCRUB_DISP="$2" ;; long) LONG_DISP="$2" ;; esac; }
+set_task_suspend()  { case "$1" in short) SHORT_SUSPEND_UNTIL="$2" ;; scrub) SCRUB_SUSPEND_UNTIL="$2" ;; long) LONG_SUSPEND_UNTIL="$2" ;; esac; }
+set_task_forced()   { case "$1" in short) SHORT_FORCED="$2" ;; scrub) SCRUB_FORCED="$2" ;; long) LONG_FORCED="$2" ;; esac; }
+set_task_failcount(){ case "$1" in short) SHORT_FAIL_COUNT="$2" ;; scrub) SCRUB_FAIL_COUNT="$2" ;; long) LONG_FAIL_COUNT="$2" ;; esac; }
+
+build_state_content() {
+	printf 'version: %s\n' "$STATE_VERSION"
+	printf 'first_run_ts: %s\n' "$FIRST_RUN_TS"
+	printf 'short_anchor_ts: %s\n' "$SHORT_ANCHOR_TS"
+	printf 'short_disp: %s\n' "$SHORT_DISP"
+	printf 'short_suspend_until: %s\n' "$SHORT_SUSPEND_UNTIL"
+	printf 'short_forced: %s\n' "$SHORT_FORCED"
+	printf 'short_fail_count: %s\n' "$SHORT_FAIL_COUNT"
+	printf 'scrub_anchor_ts: %s\n' "$SCRUB_ANCHOR_TS"
+	printf 'scrub_disp: %s\n' "$SCRUB_DISP"
+	printf 'scrub_suspend_until: %s\n' "$SCRUB_SUSPEND_UNTIL"
+	printf 'scrub_forced: %s\n' "$SCRUB_FORCED"
+	printf 'scrub_fail_count: %s\n' "$SCRUB_FAIL_COUNT"
+	printf 'long_anchor_ts: %s\n' "$LONG_ANCHOR_TS"
+	printf 'long_disp: %s\n' "$LONG_DISP"
+	printf 'long_suspend_until: %s\n' "$LONG_SUSPEND_UNTIL"
+	printf 'long_forced: %s\n' "$LONG_FORCED"
+	printf 'long_fail_count: %s\n' "$LONG_FAIL_COUNT"
+	printf 'dskchk_escalated_ts: %s\n' "$DSKCHK_ESCALATED_TS"
+	printf 'long_drive_count: %s\n' "$LONG_DRIVE_COUNT"
+	if [ -n "${RUN_STARTED:-}" ]; then
+		printf 'run_started: %s\n' "$RUN_STARTED"
+	fi
+}
+
+# Check the write BEFORE the rename; validate; never mktemp. Caller decides
+# how loud to be on failure (service path exits 0, operator path exits
+# nonzero) -- this function only returns 0/1 and never exits.
+commit_state() {
+	# NOTE: content arrives via "$(build_state_content)" -- command
+	# substitution strips ALL trailing newlines from the captured text, so
+	# printf '%s' here (no added \n) would leave the file without a final
+	# newline on its last key. Re-add exactly one with printf '%s\n' --
+	# harmless if content already somehow ends in one (this shell can't
+	# double it back, since $() already ate any it had).
+	content="$1"
+	tmp="$STATE_FILE.$PID_TAG.tmp"
+	if ! printf '%s\n' "$content" > "$tmp" 2>/dev/null; then
+		rm -f "$tmp" 2>/dev/null
+		journal_log "state write failed (could not write temp file)"
+		return 1
+	fi
+	if [ ! -s "$tmp" ] || ! grep -q '^version: ' "$tmp" 2>/dev/null; then
+		rm -f "$tmp" 2>/dev/null
+		journal_log "state write failed validation (short or missing version)"
+		return 1
+	fi
+	if ! mv -f "$tmp" "$STATE_FILE" 2>/dev/null; then
+		rm -f "$tmp" 2>/dev/null
+		journal_log "state write failed (rename)"
+		return 1
+	fi
+	return 0
+}
+
+# ---------------------------------------------------------------------
+# TIMER_PLAN.md -- maint-next publisher. ONE file, key=value lines led by
+# ts=, same idiom as maint-scrub/maint-dskchk/pool-state (item 2). Same
+# atomic-write idiom as commit_state()/beat_heartbeat() above -- never
+# mktemp, "$FILE.$PID_TAG.tmp" then mv -f, check the write before the
+# rename. Two entry points, both a plain full-record rewrite (never a
+# partial update):
+#
+#   publish_maint_idle()             -- Half 1, ts/active=0/next_epoch/type
+#   publish_maint_active phase pct eta -- Half 2, ts/active=1/phase/[min_pct]/[eta_epoch]
+#
+# publish_maint_active is the "shared, injectable publish_active()-style
+# function" item 6 calls for by name -- both run_selftest_phase and
+# run_scrub_phase call this SAME function, at phase-start (immediate write,
+# item 6) and every ~60s poll cycle (item 3), so a test can drive it
+# directly without standing up a whole phase run.
+# ---------------------------------------------------------------------
+
+publish_maint_idle() {
+	now="$(now_epoch)"
+	scrub_next="$(next_due_for scrub "$now")"
+	long_next="$(next_due_for long "$now")"
+	# Soonest of scrub/long only -- short excluded by design (Half 1). Exact
+	# tie is structurally impossible (item 9); <= just picks a deterministic
+	# side if that analysis is ever wrong.
+	if [ "$scrub_next" -le "$long_next" ]; then
+		type=scrub; next_epoch="$scrub_next"
+	else
+		type=long; next_epoch="$long_next"
+	fi
+	content="ts=$now
+active=0
+next_epoch=$next_epoch
+type=$type"
+	tmp="$MAINT_NEXT_FILE.$PID_TAG.tmp"
+	if printf '%s\n' "$content" > "$tmp" 2>/dev/null && [ -s "$tmp" ] && grep -q '^ts=' "$tmp" 2>/dev/null; then
+		mv -f "$tmp" "$MAINT_NEXT_FILE" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; journal_log "maint-next idle publish failed (rename)"; }
+	else
+		rm -f "$tmp" 2>/dev/null
+		journal_log "maint-next idle publish failed (write/validate)"
+	fi
+}
+
+# $1 = phase (short|scrub|long) -- this file's OWN vocabulary (item 2), not
+# borrowed from /run/nas-maint.current-phase. $2 = min_pct (0-100) or ""
+# to omit the line (item 5 unreadable / item 6 first-write). $3 = eta_epoch
+# (absolute epoch) or "" to omit (same rule).
+publish_maint_active() {
+	phase="$1"; min_pct="$2"; eta_epoch="$3"
+	now="$(now_epoch)"
+	content="ts=$now
+active=1
+phase=$phase"
+	[ -n "$min_pct" ] && content="$content
+min_pct=$min_pct"
+	[ -n "$eta_epoch" ] && content="$content
+eta_epoch=$eta_epoch"
+	tmp="$MAINT_NEXT_FILE.$PID_TAG.tmp"
+	if printf '%s\n' "$content" > "$tmp" 2>/dev/null && [ -s "$tmp" ] && grep -q '^ts=' "$tmp" 2>/dev/null; then
+		mv -f "$tmp" "$MAINT_NEXT_FILE" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; journal_log "maint-next active publish failed (rename)"; }
+	else
+		rm -f "$tmp" 2>/dev/null
+		journal_log "maint-next active publish failed (write/validate)"
+	fi
+}
+
+# Track a running maximum without repeating the same two-test comparison at
+# every call site. $1 = current max ("" if none yet), $2 = candidate ("" is
+# a no-op). Echoes the new max.
+update_max() {
+	cur="$1"; cand="$2"
+	if [ -z "$cand" ]; then echo "$cur"; return; fi
+	if [ -z "$cur" ] || [ "$cand" -gt "$cur" ]; then echo "$cand"; else echo "$cur"; fi
+}
+
+# Item 6/Half 2 ETA: the drive's OWN advertised self-test duration from
+# `smartctl -c` -- a static per-drive hardware constant (verified
+# TIMER_PLAN.md "ETA" facts: read twice 47 min apart mid-test, unchanged),
+# not tied to whether a test happens to be running right now. Label text
+# verified directly against the installed smartctl binary's format strings
+# (`strings /usr/sbin/smartctl`), same technique item 8 used for zpool.
+# $1 = smartctl -c output, $2 = short|long. Prints whole minutes, or
+# nothing if unparseable/"Not Supported".
+smartctl_advertised_minutes() {
+	out="$1"; kind="$2"
+	label="Short self-test routine"
+	[ "$kind" = "long" ] && label="Extended self-test routine"
+	printf '%s\n' "$out" | grep -m1 -A1 -i "$label" | tail -n1 | grep -oE '\([0-9 ]+\)' | grep -oE '[0-9]+' | head -n1
+}
+
+# Item 8 (CLOSED): parse the regular scrub-in-progress scan line, exact
+# format read directly out of the installed zpool binary's own format
+# strings (`strings /usr/sbin/zpool`, zfs-2.3.2-2~bpo12+2 -- this box's
+# installed version):
+#
+#   <repaired> repaired, <XX.XX>% done, <N> days <HH>:<MM>:<SS> to go
+#
+# $1 = zpool status output. On a match, prints "pctdone eta_seconds"
+# (pctdone truncated to an integer) and returns 0. No match at all (scrub
+# just started, malformed) or the unrelated "error scrub" format (item 8
+# scoping note -- out of scope, no "to go" suffix in that format to begin
+# with, but excluded explicitly rather than relying on that alone) --
+# prints nothing, returns 1; composes with item 5's omit-on-unreadable.
+#
+# A leading-zero two-digit field like "08" or "09" is invalid octal, so
+# handing it to $(( )) unmodified fails outright -- not a hypothetical, HH
+# ranges 00-23 and MM/SS 00-59, so 08/09 are routine, not edge cases.
+# strip_lz() below strips it via pure POSIX pattern matching, NOT the
+# `10#$x` base-prefix trick -- verified live on THIS box (dash 0.5.12,
+# `/bin/sh`'s actual target): dash does not implement that syntax at all
+# ("arithmetic expression: expecting EOF: 10#08"), unlike bash/ksh where it
+# works. `10#` would have been a silent no-op fix that still crashed under
+# the shell this script actually runs as. Caught by the offline test suite,
+# not inferred from reading the code.
+strip_lz() {
+	v="$1"
+	lead="${v%%[!0]*}"
+	v="${v#"$lead"}"
+	[ -z "$v" ] && v=0
+	printf '%s' "$v"
+}
+
+parse_scrub_progress() {
+	text="$1"
+	printf '%s' "$text" | grep -qi 'error scrub' && return 1
+	row="$(printf '%s\n' "$text" | sed -nE 's/.*repaired, ([0-9]+)\.[0-9]+% done, ([0-9]+) days ([0-9]+):([0-9]+):([0-9]+) to go.*/\1 \2 \3 \4 \5/p' | head -n1)"
+	[ -z "$row" ] && return 1
+	pctdone="$(printf '%s' "$row" | cut -d' ' -f1)"
+	d="$(printf '%s' "$row" | cut -d' ' -f2)"
+	hh="$(printf '%s' "$row" | cut -d' ' -f3)"
+	mm="$(printf '%s' "$row" | cut -d' ' -f4)"
+	ss="$(printf '%s' "$row" | cut -d' ' -f5)"
+	pctdone="$(strip_lz "$pctdone")"
+	d="$(strip_lz "$d")"; hh="$(strip_lz "$hh")"; mm="$(strip_lz "$mm")"; ss="$(strip_lz "$ss")"
+	pctdone=$((pctdone))
+	eta_seconds=$((d * DAY + hh * HOUR + mm * 60 + ss))
+	echo "$pctdone $eta_seconds"
+	return 0
+}
+
+# ---------------------------------------------------------------------
+# Bootstrap (step 0.4) -- seed forward, never a stored future anchor.
+# ---------------------------------------------------------------------
+
+bootstrap() {
+	now="$1"; was_unparseable="$2"
+	FIRST_RUN_TS="$now"
+	SHORT_ANCHOR_TS="$(last_sunday_epoch "$now")"; SHORT_DISP="seeded"
+	SCRUB_ANCHOR_TS="$(scrub_candidate_anchor "$now")"; SCRUB_DISP="seeded"
+	LONG_ANCHOR_TS="$(long_candidate_anchor "$now")"; LONG_DISP="seeded"
+	SHORT_SUSPEND_UNTIL=0; SCRUB_SUSPEND_UNTIL=0; LONG_SUSPEND_UNTIL=0
+	SHORT_FORCED=0; SCRUB_FORCED=0; LONG_FORCED=0
+	SHORT_FAIL_COUNT=0; SCRUB_FAIL_COUNT=0; LONG_FAIL_COUNT=0
+	DSKCHK_ESCALATED_TS=0
+	# Seed EVERY baseline the owed computation compares against, not only the
+	# anchors above. Left at 0, the hazard-3 gate reads "0 drives before, N now"
+	# as a drive change and forces an unscheduled long test on a freshly seeded
+	# system -- observed in production 2026-07-22, on all 8 drives. If enumeration
+	# comes up empty here, leave it 0: the gate treats 0 as UNKNOWN and declines
+	# to force work, which is the safe direction.
+	LONG_DRIVE_COUNT=0
+	_bs_drv="$(list_drives || true)"
+	[ -n "$_bs_drv" ] && LONG_DRIVE_COUNT="$(printf '%s\n' "$_bs_drv" | grep -c .)"
+	RUN_STARTED=""
+	if commit_state "$(build_state_content)"; then
+		if [ "$was_unparseable" -eq 1 ]; then
+			log_event 1 "schedule state unparseable or unknown version -- reseeded"
+		fi
+		return 0
+	fi
+	journal_log "bootstrap write failed"
+	return 1
+}
+
+# Bootstrap-if-needed for callers OTHER than the nightly service path
+# (operator suspend/skip/run also write state, and must not do so against
+# an un-seeded file -- otherwise the first-ever invocation of an operator
+# command silently bypasses seed-forward bootstrap). MUST be called with
+# the state lock already held; reloads state fresh afterward either way.
+ensure_bootstrapped() {
+	if [ ! -f "$STATE_FILE" ] || [ "$STATE_UNPARSEABLE" -eq 1 ]; then
+		was=0; [ "$STATE_UNPARSEABLE" -eq 1 ] && was=1
+		bootstrap "$(now_epoch)" "$was"
+		load_state_fresh
+	fi
+}
+
+# ---------------------------------------------------------------------
+# Drive enumeration.
+#
+# "Reuse list_drives()" was corrected 2026-07-22 (spec, step 4): two
+# separate `sh` scripts cannot share a shell function without one sourcing
+# (and thereby executing) the other, so that instruction was never
+# implementable as literally written. What is actually required is that
+# the two enumerations be IDENTICAL -- same glob, same default, same
+# `*-part*` exclusion -- not that there be one copy of the code. This
+# function matches nas-feed-smart's list_drives() as it stands TODAY:
+# same default glob, same exclusion, same NAS_SMART_DRIVES injection
+# point for tests.
+#
+# LANDING-2 COUPLING (load-bearing, not incidental, DONE 2026-07-22): the
+# feeder's glob widened `ata-ST*` -> `ata-*` in the same commit as this
+# script's default below -- widen only one and the two enumerations
+# diverge, so a cross-vendor replacement drive is enumerated by the feeder,
+# tested by nobody here, and the panel still claims full coverage. That is
+# exactly the false all-clear the widening exists to prevent, re-created
+# one layer up. The equality between the two enumerations is a mandatory
+# test ("confirm the orchestrator and the feeder resolve the same list
+# from the same injected input"), not just an inspection -- verified
+# 2026-07-22 by extracting both list_drives() bodies and diffing their
+# output against real /dev/disk/by-id (read-only, zero smartctl calls,
+# zero drive wake) -- identical 8-drive list -- plus a synthetic fixture
+# proving the widened glob actually enumerates a non-Seagate name that the
+# old `ata-ST*` glob would have silently dropped. NAS_DRIVE_GLOB is the
+# override seam for that test, in the same spirit as the feeders'
+# overridable-binary rule.
+# ---------------------------------------------------------------------
+
+list_drives() {
+	if [ -n "${NAS_SMART_DRIVES:-}" ]; then
+		set -f
+		for d in $NAS_SMART_DRIVES; do
+			[ -n "$d" ] && printf '%s\n' "$d"
+		done
+		set +f
+		return 0
+	fi
+	glob="${NAS_DRIVE_GLOB:-ata-*}"
+	found=0
+	for f in "/dev/disk/by-id/"$glob; do
+		case "$f" in *-part*) continue ;; esac
+		[ -e "$f" ] || continue
+		printf '%s\n' "$f"
+		found=1
+	done
+	[ "$found" -eq 1 ]
+}
+
+# ---------------------------------------------------------------------
+# zpool helpers
+# ---------------------------------------------------------------------
+
+zpool_status_text() {
+	$TIMEOUT_BIN 30 "$ZPOOL" status "$POOL" 2>/dev/null
+}
+
+# TRI-STATE checks (BUG-006/BUG-008/BUG-044 fix). The old boolean forms
+# collapsed "zpool status timed out / errored" into "no" -- a single 30s
+# stall mid-scrub read as "scrub finished" (marking an unfinished scrub
+# satisfied and stacking the next phase on top of it), and the once-checked
+# resilver gates failed OPEN during the exact drive-replacement window they
+# exist to protect. rc: 0 = definitely yes, 1 = definitely no,
+# 2 = UNKNOWN (no status output). Callers must route 2 to the RISKIER
+# assumption: gates decline, poll loops keep polling.
+resilver_check() {
+	out="$(zpool_status_text)"
+	[ -n "$out" ] || return 2
+	printf '%s' "$out" | grep -qi 'scan:.*resilver.*in progress' && return 0
+	return 1
+}
+
+scan_check() {
+	# scrub OR resilver scan currently in progress
+	out="$(zpool_status_text)"
+	[ -n "$out" ] || return 2
+	printf '%s' "$out" | grep -qi 'scan:.*in progress' && return 0
+	return 1
+}
+
+# ---------------------------------------------------------------------
+# Hazard 2 escalation (step 0.5) -- "no long test has ever completed
+# since install" -- fires at most once per long cycle (~91 d), only after
+# bootstrap has written a first-run timestamp, only if maint-dskchk is
+# actually publishing cov=none (absent file -> skip silently, Phase 2
+# hasn't shipped).
+# ---------------------------------------------------------------------
+
+hazard2_escalation_check() {
+	now="$1"
+	[ -f "$DSKCHK_FILE" ] || return 0
+	cov="$(grep -m1 '^dskchk_cov=' "$DSKCHK_FILE" 2>/dev/null | cut -d= -f2-)"
+	[ "$cov" = "none" ] || return 0
+	[ "$FIRST_RUN_TS" -gt 0 ] || return 0
+	long_cycle=$((91 * DAY))
+	# "Absent or same-run first-run timestamp ⇒ skip" -- zero time elapsed
+	# since install can never legitimately fire.
+	[ "$now" -gt "$FIRST_RUN_TS" ] || return 0
+	elapsed=$((now - FIRST_RUN_TS))
+	[ "$elapsed" -gt "$long_cycle" ] || return 0
+	since_escalated=$((now - DSKCHK_ESCALATED_TS))
+	if [ "$DSKCHK_ESCALATED_TS" -le 0 ] || [ "$since_escalated" -gt "$long_cycle" ]; then
+		state_lock_acquire
+		load_state_fresh
+		DSKCHK_ESCALATED_TS="$now"
+		commit_state "$(build_state_content)" || journal_log "could not persist dskchk_escalated_ts"
+		state_lock_release
+		log_event 2 "no long test has ever completed since install -- date capture may be broken"
+	fi
+}
+
+# ---------------------------------------------------------------------
+# Drive signature helpers (own the self-test log parsing used by both the
+# reconciliation pass below and the maintenance sequence).
+# ---------------------------------------------------------------------
+
+# Parse the newest `-l selftest` row from smartctl output. Prints
+# "description|status|remaining_or_lifetime" or empty if no rows.
+# Column-position matching, never whitespace-split (both Test_Description
+# and Status contain spaces).
+newest_selftest_row() {
+	printf '%s\n' "$1" | awk '
+		/^# *[0-9]+ / || /^ *[0-9]+ /{
+			# ATA log fixed-width columns (verified against smartctl.8):
+			#   Num  Test_Description    Status                  Remaining  LifeTime(hours)  LBA_of_first_error
+			line = $0
+			desc = substr(line, 6, 20); gsub(/^[ \t]+|[ \t]+$/, "", desc)
+			stat = substr(line, 26, 24); gsub(/^[ \t]+|[ \t]+$/, "", stat)
+			rest = substr(line, 50); gsub(/^[ \t]+|[ \t]+$/, "", rest)
+			print desc "|" stat "|" rest
+			exit
+		}
+	'
+}
+
+normalize_sig() {
+	printf '%s\n' "$1" | tr -s '[:space:]' '_'
+}
+
+selftest_signature() {
+	# $1 = "desc|status|rest" row -> normalized signature string
+	printf '%s\n' "$1" | awk -F'|' '{gsub(/[ \t]+/,"_",$0); print}'
+}
+
+# Currently unused within this landing (see the BUILDER'S NOTE above
+# reconcile_and_compute_owed) -- kept because it documents the "only
+# Extended* counts as a long test" rule and is the natural hook for
+# artifact-3-independent long reconciliation if that is ever added here.
+is_completed_extended() {
+	# $1 = description field
+	case "$1" in Extended*) return 0 ;; *) return 1 ;; esac
+}
+
+is_completed_status() {
+	# $1 = status field; matches any terminal "Completed..." form
+	case "$1" in
+		Completed*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+is_pass_status() {
+	case "$1" in
+		"Completed without error") return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+is_failure_status() {
+	case "$1" in
+		Completed:*failure*|"Completed: handling damage??") return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+# ---------------------------------------------------------------------
+# Reconcile satisfaction from OBSERVATION (step 0.6), then compute the
+# owed work list.
+#
+# BUILDER'S NOTE on scope (see report): the spec's reconciliation model
+# ("a completed scrub in zpool history, or a per-drive completed-long-test
+# date") assumes artifact 3's feed-smart.state date field, which is
+# landing 2 and explicitly out of scope here. Scrub reconciliation below
+# is fully self-contained (zpool history is independent of artifact 3) and
+# is built as specified.
+#
+# Long-test reconciliation from external observation (a hand-run
+# smartctl, or a kill-then-self-finish) IS NOW BUILT -- see
+# oldest_long_completion_epoch() above and its caller in
+# reconcile_and_compute_owed. It reads the feeder's published per-drive
+# date rather than polling drives itself, which is what makes it safe.
+#
+# The history below explains why it is NOT done by self-polling, and that
+# ban still stands: an earlier draft of this script polled every
+# enumerated drive's self-test log every night (even no-op nights) via a
+# no-wake `-n standby` read and tracked its own per-drive signature
+# history to detect this. Testing
+# surfaced that this made hazard 3 ("a lagging drive forces long due")
+# fire unconditionally, on ANY night, before a drive had ever been
+# observed awake -- i.e. exactly the forbidden "due-based trigger" /
+# off-cadence catch-up the spec's own preamble (S3) and hazard 3's text
+# ("no rule brings a long test forward") rule out. Rather than ship a
+# mechanism that can start a spurious ~15h long test off the natural
+# quarterly anchor, hazard 3 below is scoped down to something provably
+# safe: gated strictly to the long anchor's own tolerance window, and
+# keyed on enumerated drive COUNT (persisted at the end of a satisfied
+# long run) rather than per-drive signatures. This still catches the
+# concrete case hazard 3 exists for -- a replacement drive present when
+# the quarterly anchor's window arrives -- without ever running early.
+# The finer-grained "per-drive NEW display" is display-only and belongs
+# to MAINT_COUNTER_PLAN.md Phase 2 (also landing 2, also out of scope).
+# ---------------------------------------------------------------------
+
+# Scrub reconciliation: newest completed scrub time from `zpool history
+# -i`. Prints an epoch, or empty if none found / zpool unavailable.
+last_completed_scrub_epoch() {
+	$TIMEOUT_BIN 30 "$ZPOOL" history -i "$POOL" 2>/dev/null | awk '
+		/scan setup.*scrub|scrub setup/ { in_scrub=1 }
+		/scan setup.*resilver|resilver setup/ { in_scrub=0 }
+		/scan done|scrub.*with [0-9]+ errors on/ {
+			if ($0 ~ /scrub/ || in_scrub) {
+				# line begins "YYYY-MM-DD.HH:MM:SS ..."
+				split($0, p, " ")
+				print p[1]
+			}
+			in_scrub=0
+		}
+	' | tail -n1 | tr '.' ' ' | { read -r d t _rest; [ -n "${d:-}" ] && date -d "$d $t" +%s 2>/dev/null; }
+}
+
+# Long-test reconciliation from OBSERVATION (step 0.6). Prints the OLDEST
+# per-drive completed-Extended date across ALL enumerated drives, or empty if
+# ANY enumerated drive lacks a row or lacks a date -- partial coverage is never
+# satisfaction (hazard 3: an aggregate that skips unrecorded drives hides the
+# laggard). Oldest, not newest: the anchor asserts EVERY drive was tested.
+#
+# Source is the feeder's published state. nas-maint reading it is the ALLOWED
+# direction -- the state-layout ban is on the conky/feeder path reading
+# /var/lib/nas-maint, not the reverse.
+#
+# NOTE the entity-naming seam: list_drives emits /dev/disk/by-id/ata-X, the
+# feeder writes bare ata-X. Without the basename normalisation below, ZERO rows
+# match and this silently never fires -- and its no-op state is identical to the
+# expected "no long test has completed yet", so nothing else would catch it.
+#
+# A missing/empty/garbage state file yields empty: no reconciliation, never an
+# error. The feeder is an independent unit and may not have run.
+oldest_long_completion_epoch() {
+	[ -f "$FEED_SMART_STATE" ] || return 0
+	_old_want=""
+	for _old_d in $(list_drives 2>/dev/null || true); do
+		[ -n "$_old_d" ] || continue
+		# basename: /dev/disk/by-id/ata-X -> ata-X, the feeder's entity form
+		_old_want="$_old_want ${_old_d##*/}"
+	done
+	[ -n "$_old_want" ] || return 0
+	awk -F'\t' -v want="$_old_want" '
+		BEGIN {
+			n = split(want, a, " ")
+			for (i = 1; i <= n; i++) if (a[i] != "") { need[a[i]] = 1; n_want++ }
+		}
+		($1 in need) && !seen[$1]++ {
+			# "-" (or anything non-numeric) = no completed Extended test
+			# recorded for this drive -> partial coverage, never satisfaction.
+			if ($5 !~ /^[0-9]+$/) { partial = 1; exit }
+			n_have++
+			if (oldest == "" || $5 + 0 < oldest + 0) oldest = $5
+		}
+		END {
+			if (partial) exit 0
+			if (n_want > 0 && n_have == n_want && oldest != "") print oldest
+		}
+	' "$FEED_SMART_STATE" 2>/dev/null
+}
+
+# reconcile_and_compute_owed sets: OWED_SHORT, OWED_SCRUB, OWED_LONG (0/1),
+# TEST (short|long|""), and *_CANDIDATE globals for the anchors this
+# window would satisfy.
+reconcile_and_compute_owed() {
+	now="$1"
+	# When this window opened -- mark_task_result decides early credit from
+	# it, not from completion time (same reasoning as the *_CANDIDATE
+	# captures below).
+	WINDOW_START_TS="$now"
+
+	SHORT_CANDIDATE="$(candidate_anchor_for short "$now")"
+	SCRUB_CANDIDATE="$(candidate_anchor_for scrub "$now")"
+	LONG_CANDIDATE="$(candidate_anchor_for long "$now")"
+
+	# --- reconcile scrub from zpool history, independent of our own run ---
+	sc_ep="$(last_completed_scrub_epoch)"
+	if [ -n "${sc_ep:-}" ]; then
+		early=$((SCRUB_EARLY_D * DAY)); late=$((SCRUB_LATE_D * DAY))
+		if [ "$sc_ep" -ge "$((SCRUB_CANDIDATE - early))" ] && [ "$sc_ep" -le "$((SCRUB_CANDIDATE + late))" ] \
+			&& [ "$SCRUB_ANCHOR_TS" -lt "$SCRUB_CANDIDATE" ]; then
+			# RECONCILE_READONLY: `status` must report the same verdict the run
+			# would reach, but requirement 4(j) makes it read-only. Compute the
+			# reconciled values in memory and skip the persist. Read-only is the
+			# binding constraint -- status prints rather than writes.
+			if [ "${RECONCILE_READONLY:-0}" -eq 1 ]; then
+				SCRUB_ANCHOR_TS="$SCRUB_CANDIDATE"; SCRUB_DISP="satisfied"; SCRUB_FAIL_COUNT=0
+			else
+				state_lock_acquire; load_state_fresh
+				SCRUB_ANCHOR_TS="$SCRUB_CANDIDATE"; SCRUB_DISP="satisfied"; SCRUB_FAIL_COUNT=0
+				commit_state "$(build_state_content)" || journal_log "could not persist scrub reconciliation"
+				state_lock_release
+			fi
+		fi
+	fi
+
+	# --- reconcile long from per-drive observation, independent of our own run.
+	# Mirrors the scrub branch above. Deliberate divergence from close_anchor:
+	# this does NOT also close `short`. close_anchor may, because the long it
+	# just ran covered THIS window; a reconciled long may have completed weeks
+	# ago and cannot cover this week's short anchor. ---
+	lg_ep="$(oldest_long_completion_epoch)"
+	if [ -n "${lg_ep:-}" ]; then
+		l_early=$((LONG_EARLY_D * DAY)); l_late=$((LONG_LATE_D * DAY))
+		if [ "$lg_ep" -ge "$((LONG_CANDIDATE - l_early))" ] && [ "$lg_ep" -le "$((LONG_CANDIDATE + l_late))" ] \
+			&& [ "$LONG_ANCHOR_TS" -lt "$LONG_CANDIDATE" ]; then
+			# long_drive_count MUST be written too, or the hazard-3 gate
+			# re-opens the anchor this just closed on the very next check.
+			lg_cnt=0
+			lg_drv="$(list_drives || true)"
+			[ -n "$lg_drv" ] && lg_cnt="$(printf '%s\n' "$lg_drv" | grep -c .)"
+			if [ "${RECONCILE_READONLY:-0}" -eq 1 ]; then
+				LONG_ANCHOR_TS="$LONG_CANDIDATE"; LONG_DISP="satisfied"; LONG_FAIL_COUNT=0
+				LONG_DRIVE_COUNT="$lg_cnt"
+			else
+				state_lock_acquire; load_state_fresh
+				LONG_ANCHOR_TS="$LONG_CANDIDATE"; LONG_DISP="satisfied"; LONG_FAIL_COUNT=0
+				LONG_DRIVE_COUNT="$lg_cnt"
+				commit_state "$(build_state_content)" || journal_log "could not persist long reconciliation"
+				state_lock_release
+				# No health event: reconciliation is normal operation, not a
+				# condition. Matches the scrub branch, and avoids bumping the
+				# events counter's unacked count for a healthy outcome.
+				journal_log "long anchor reconciled from observation ($lg_cnt drives)"
+			fi
+		fi
+	fi
+
+	# --- raw owed from anchor + suspend + forced ---
+	# OWED_REASON records only NON-OBVIOUS triggers (the hazard-3 gate, an
+	# operator force). A plain anchor-due needs no explanation: `status` already
+	# prints each task's next-due date beside it.
+	OWED_SHORT=0; OWED_SCRUB=0; OWED_LONG=0; OWED_REASON=""
+	for t in short scrub long; do
+		case "$t" in
+			short) candidate="$SHORT_CANDIDATE" ;;
+			scrub) candidate="$SCRUB_CANDIDATE" ;;
+			long)  candidate="$LONG_CANDIDATE" ;;
+		esac
+		closed="$(task_anchor_ts "$t")"
+		late="$(task_late_days "$t")"
+		owed=0
+		if [ "$closed" -lt "$candidate" ] && [ "$now" -le "$((candidate + late * DAY))" ]; then
+			owed=1
+		fi
+		susp="$(task_suspend "$t")"
+		if [ "$susp" -gt "$now" ]; then owed=0; fi
+		if [ "$(task_forced "$t")" -eq 1 ]; then
+			owed=1
+			OWED_REASON="${OWED_REASON:+$OWED_REASON; }$t forced by operator"
+		fi
+		case "$t" in short) OWED_SHORT=$owed ;; scrub) OWED_SCRUB=$owed ;; long) OWED_LONG=$owed ;; esac
+	done
+
+	# --- hazard 3 (scoped -- see the BUILDER'S NOTE above): a drive
+	# enumeration change forces long owed even when the anchor reads
+	# satisfied -- but ONLY inside the long anchor's own tolerance window,
+	# never off-cycle. Gating on the window is what keeps this from being
+	# the forbidden due-based trigger: outside the window it is silently
+	# a no-op, exactly like any other unowed task. ---
+	long_late=$((LONG_LATE_D * DAY))
+	if [ "$now" -ge "$LONG_CANDIDATE" ] && [ "$now" -le "$((LONG_CANDIDATE + long_late))" ]; then
+		cur_count=0
+		drv="$(list_drives || true)"
+		[ -n "$drv" ] && cur_count="$(printf '%s\n' "$drv" | grep -c .)"
+		# An absent/zero baseline means UNKNOWN, never CHANGED. Bootstrap seeds
+		# it, so 0 should not occur -- but seeding can come up empty if
+		# enumeration fails at first run, and a state-version upgrade can
+		# introduce the field into an existing file. Both must decline to force
+		# work: a false fire costs ~15h of self-tests across 8 drives,
+		# a missed fire delays one long test by one quarter.
+		# A zero CURRENT count is equally untrustworthy -- that is a failed
+		# enumeration, not an empty bay.
+		if [ "$LONG_DRIVE_COUNT" -gt 0 ] && [ "$cur_count" -gt 0 ] \
+			&& [ "$cur_count" -ne "$LONG_DRIVE_COUNT" ]; then
+			OWED_LONG=1
+			OWED_REASON="drive count changed: $cur_count, baseline $LONG_DRIVE_COUNT"
+		fi
+	fi
+
+	# --- 0.7 cross-night retry cap: a capped task is not auto-owed.
+	# forced overrides the cap (operator can always force). ---
+	for t in short scrub long; do
+		fc="$(task_failcount "$t")"
+		fo="$(task_forced "$t")"
+		if [ "$fc" -ge "$RETRY_CAP" ] && [ "$fo" -ne 1 ]; then
+			case "$t" in short) OWED_SHORT=0 ;; scrub) OWED_SCRUB=0 ;; long) OWED_LONG=0 ;; esac
+		fi
+	done
+
+	# --- replacement rule: long owed => short NOT added, at decision
+	# time, anticipating satisfaction. ---
+	if [ "$OWED_LONG" -eq 1 ]; then OWED_SHORT=0; fi
+
+	TEST=""
+	if [ "$OWED_LONG" -eq 1 ]; then TEST="long"; elif [ "$OWED_SHORT" -eq 1 ]; then TEST="short"; fi
+}
+
+# ---------------------------------------------------------------------
+# BUG-074 -- archive acknowledged health-events lines (step 0.1b)
+# ---------------------------------------------------------------------
+# Moves every line poll.lua no longer counts -- timestamp at or below the
+# persisted ack watermark, or a timestamp poll.lua cannot parse -- from the
+# live log to EVENTS_ARCHIVE_FILE. Unacked lines stay in the live log however
+# old they are: only `nas-maint ack` may make an event stop counting.
+# logrotate rotates the archive, never the live log.
+#
+# The awk parse MIRRORS poll.lua's parse_ts and ts_gt: leading whitespace,
+# digits, an optional "." and fraction padded or cut to 9 digits, anything
+# over 1e12 rejected, compared as a (sec, nsec) integer pair -- one awk
+# double cannot hold sec.nsec exactly at today's epochs. If the two drift, a
+# counted line could be archived. EVENTS_ARCHIVE_TESTS.sh holds the parity
+# cases. Runs under LC_ALL=C so length() counts bytes, like the read cap.
+#
+# Reads the PERSISTED watermark (events-ack) only, never a pending ack
+# request, so a race with poll.lua can only keep a line longer, never drop
+# one early. A missing or unparseable watermark is 0: nothing is archived.
+#
+# Keep cap: when the unacked lines exceed EVENTS_KEEP_CAP bytes, the oldest
+# are condensed into ONE summary line (source "events") carrying their
+# highest severity and their NEWEST timestamp, so an ack clears it exactly
+# when it would have cleared every original and the colour can never drop.
+# The count undercounts; the originals go to the archive. Condensing a
+# summary again carries its count forward.
+#
+# A final line with no newline (a writer that died mid-append) stays at the
+# end verbatim, exactly as found; poll.lua ignores it either way.
+#
+# Disk order: archive append FIRST, then the atomic rename of the new live
+# log. A failure between the two leaves lines in both files, which is
+# harmless (acked lines in the live log do not count, and `log` drops exact
+# duplicates). The reverse order could lose a line.
+#
+# Holds the log lock (append_health_line) for the whole read-rewrite, so no
+# writer can append to the copy being replaced. Always returns 0 and
+# journals what it did: it must never stop a maintenance run.
+archive_health_events() {
+	[ -s "$LOG_FILE" ] || return 0
+	keep_tmp="$LOG_FILE.$PID_TAG.keep.tmp"
+	arch_tmp="$LOG_FILE.$PID_TAG.arch.tmp"
+	(
+		flock -w 30 9 || { journal_log "archive: health-events lock busy, skipped"; exit 0; }
+		[ -s "$LOG_FILE" ] || exit 0
+		ack_line="$(head -n 1 "$EVENTS_ACK_FILE" 2>/dev/null)"
+		torn=0
+		[ "$(tail -c 1 "$LOG_FILE" | wc -l)" -eq 1 ] || torn=1
+		result="$(LC_ALL=C awk -v ack="$ack_line" -v torn="$torn" \
+			-v cap="$EVENTS_KEEP_CAP" -v keep="$keep_tmp" -v arch="$arch_tmp" '
+			function parse(s,   d, rest, frac) {
+				sub(/^[ \t\n\v\f\r]+/, "", s)
+				if (!match(s, /^[0-9]+/)) return 0
+				d = substr(s, 1, RLENGTH); rest = substr(s, RLENGTH + 1)
+				frac = ""
+				if (match(rest, /^\.[0-9]+/)) frac = substr(rest, 2, RLENGTH - 1)
+				sub(/^0+/, "", d)
+				if (d == "") d = "0"
+				if (length(d) > 13 || d + 0 > 1e12) return 0
+				PS = d + 0; PN = substr(frac "000000000", 1, 9) + 0
+				return 1
+			}
+			function sevof(v) {
+				if (v !~ /^[ \t\n\v\f\r]*[0-9]+(\.[0-9]*)?[ \t\n\v\f\r]*$/) return 3
+				v = int(v + 0)
+				return v < 1 ? 1 : (v > 3 ? 3 : v)
+			}
+			BEGIN {
+				if (parse(ack)) { AS = PS; AN = PN } else { AS = 0; AN = 0 }
+			}
+			{ line[NR] = $0 }
+			END {
+				last = NR; frag = ""
+				if (torn == 1 && NR > 0) { frag = line[NR]; last = NR - 1 }
+				na = 0; nk = 0; bytes = 0
+				for (i = 1; i <= last; i++) {
+					split(line[i], f, "\t")
+					if (parse(f[1]) && (PS > AS || (PS == AS && PN > AN))) {
+						nk++; k[nk] = line[i]; ks[nk] = PS; kn[nk] = PN
+						kv[nk] = sevof(f[2]); kc[nk] = 1
+						if (f[3] == "events" && match(f[4], /^[0-9]+ older unacknowledged events condensed/))
+							kc[nk] = substr(f[4], 1, index(f[4], " ") - 1) + 0
+						bytes += length(line[i]) + 1
+					} else {
+						arc[++na] = line[i]
+					}
+				}
+				cut = 0
+				if (nk > 0 && bytes + length(frag) > cap) {
+					removed = 0; n = 0; ms = 0; mn = 0; mv = 0
+					for (cut = 1; cut <= nk; cut++) {
+						removed += length(k[cut]) + 1
+						n += kc[cut]
+						if (kv[cut] > mv) mv = kv[cut]
+						if (ks[cut] > ms || (ks[cut] == ms && kn[cut] > mn)) { ms = ks[cut]; mn = kn[cut] }
+						summ = sprintf("%d.%09d\t%d\tevents\t%d older unacknowledged events condensed into this line; originals in health-events.archive", ms, mn, mv, n)
+						if (bytes - removed + length(summ) + 1 + length(frag) <= cap) break
+					}
+					if (cut > nk) cut = nk
+				}
+				if (na + cut == 0) { print "NOCHANGE"; exit 0 }
+				printf "" > arch
+				for (i = 1; i <= na; i++) print arc[i] > arch
+				for (i = 1; i <= cut; i++) print k[i] > arch
+				printf "" > keep
+				if (cut > 0) print summ > keep
+				for (i = cut + 1; i <= nk; i++) print k[i] > keep
+				if (frag != "") printf "%s", frag > keep
+				if (close(arch) != 0 || close(keep) != 0) { print "WRITEFAIL"; exit 1 }
+				printf "archived %d acknowledged, condensed %d unacknowledged, kept %d\n", na, cut, nk - cut
+			}' "$LOG_FILE")"
+		case "$result" in
+			NOCHANGE) exit 0 ;;
+			archived*) ;;
+			*) journal_log "archive: health-events scan failed, live log untouched"; exit 0 ;;
+		esac
+		if ! cat "$arch_tmp" >> "$EVENTS_ARCHIVE_FILE"; then
+			journal_log "archive: could not append to $EVENTS_ARCHIVE_FILE, live log untouched"
+			exit 0
+		fi
+		chmod --reference="$LOG_FILE" "$keep_tmp" 2>/dev/null
+		chown --reference="$LOG_FILE" "$keep_tmp" 2>/dev/null
+		if ! mv -f "$keep_tmp" "$LOG_FILE"; then
+			journal_log "archive: could not replace the live log; archived lines are in both files"
+			exit 0
+		fi
+		journal_log "archive: health-events $result"
+	) 9>>"$LOG_FILE.lock"
+	rm -f "$keep_tmp" "$arch_tmp"
+	return 0
+}
+
+# ---------------------------------------------------------------------
+# Heartbeat --beats on every invocation that ran, including declines,
+# EXCEPT the unsynchronized-clock decline (never persist a timestamp
+# taken from a clock just declined as untrusted) and a failed run.
+# ---------------------------------------------------------------------
+
+beat_heartbeat() {
+	hb_tmp="$HEARTBEAT_FILE.$PID_TAG.tmp"
+	date +%s > "$hb_tmp" 2>/dev/null && mv -f "$hb_tmp" "$HEARTBEAT_FILE" 2>/dev/null \
+		|| journal_log "heartbeat write failed"
+}
+
+# ---------------------------------------------------------------------
+# Watchdog ping for the long-running wait loops (steps 3 & 5).
+#
+# There is no spin-down pause here any more: hd-idle was removed 2026-08-04
+# and the pool drives now spin continuously, so nothing can park a drive out
+# from under a self-test and no pause/re-assert is needed. See
+# plan-archive/HD_IDLE_REMOVAL_PLAN.md.
+# ---------------------------------------------------------------------
+
+notify_watchdog() { $SYSTEMD_NOTIFY WATCHDOG=1 2>/dev/null; }
+
+# Re-check the shared state file for a newly-issued suspend/skip on the
+# given task (question 4(k)). Returns 0 (deferred) if so.
+newly_deferred() {
+	task="$1"
+	load_state_fresh
+	susp="$(task_suspend "$task")"
+	now="$(now_epoch)"
+	[ "$susp" -gt "$now" ] && return 0
+	candidate="$(candidate_anchor_for "$task" "$now")"
+	closed="$(task_anchor_ts "$task")"
+	[ "$closed" -ge "$candidate" ] && [ "$(task_disp "$task")" = "skipped" ] && return 0
+	return 1
+}
+
+# ---------------------------------------------------------------------
+# Wrinkle #1 retry classification helpers
+# ---------------------------------------------------------------------
+
+# $1 = pre-test snapshot sig, $2 = post-wait row "desc|status|rest"
+classify_result() {
+	pre="$1"; row="$2"
+	[ -z "$row" ] && { echo "INCOMPLETE"; return; }
+	desc="${row%%|*}"; rem="${row#*|}"; stat="${rem%%|*}"
+	sig="$(selftest_signature "$row")"
+	if [ "$sig" = "$pre" ]; then
+		echo "INCOMPLETE"   # stale PASS guard -- not fresh
+		return
+	fi
+	if is_failure_status "$stat"; then echo "DEFINITIVE"; return; fi
+	if is_pass_status "$stat"; then echo "PASS"; return; fi
+	echo "INCOMPLETE"
+}
+
+# ---------------------------------------------------------------------
+# Maintenance sequence
+# ---------------------------------------------------------------------
+
+write_run_started() {
+	tasks="$1"
+	state_lock_acquire
+	load_state_fresh
+	RUN_STARTED="$(now_epoch) tasks=$tasks"
+	commit_state "$(build_state_content)"
+	rc=$?
+	state_lock_release
+	return $rc
+}
+
+clear_run_started() {
+	state_lock_acquire
+	load_state_fresh
+	RUN_STARTED=""
+	commit_state "$(build_state_content)"
+	rc=$?
+	state_lock_release
+	return $rc
+}
+
+# Which Sunday a completed short test closes. Anchors never move; a run
+# only decides WHICH fixed anchor it fulfils:
+#   - this week's (SHORT_CANDIDATE) if still open and inside its late
+#     window when the window opened -- the scheduled case;
+#   - else next Sunday's, if the window opened within SHORT_EARLY_D of it
+#     (a forced short on Saturday from 03:00): fulfilled early, and that
+#     Sunday's 03:00 run then has nothing owed;
+#   - else this week's candidate, exactly as before (an extra test; the
+#     next Sunday still runs).
+# short is the only task that needs this here: scrub and long are
+# credited early by step-0 observation-reconciliation, which short does
+# not have. Caller holds the state lock with state freshly loaded.
+short_close_target() {
+	sct_closed="$SHORT_ANCHOR_TS"
+	sct_start="${WINDOW_START_TS:-$(now_epoch)}"
+	if [ "$sct_closed" -lt "$SHORT_CANDIDATE" ] \
+		&& [ "$sct_start" -le "$((SHORT_CANDIDATE + SHORT_LATE_D * DAY))" ]; then
+		echo "$SHORT_CANDIDATE"
+		return 0
+	fi
+	# Next Sunday 03:00 by the calendar, never candidate + 7*DAY: across a
+	# DST change that lands on 02:00 or 04:00, and a stored 02:00 would
+	# read as "before that Sunday's 03:00 candidate" -- credit lost.
+	sct_next="$(last_sunday_epoch "$((SHORT_CANDIDATE + 7 * DAY + 12 * HOUR))")"
+	# Window opens SHORT_EARLY_D calendar days before, same wall-clock time
+	# (Saturday 03:00 even on a DST weekend, where 1*DAY back is 02:00 or
+	# 04:00). Offset first: GNU date misreads a trailing "-N days".
+	sct_early="$(date -d "-$SHORT_EARLY_D days $(date -d "@$sct_next" '+%Y-%m-%d %H:%M:%S')" +%s)"
+	if [ "$sct_start" -ge "$sct_early" ]; then
+		echo "$sct_next"
+	else
+		echo "$SHORT_CANDIDATE"
+	fi
+}
+
+mark_task_result() {
+	# $1 task, $2 = satisfied|failed
+	#
+	# NOTE: uses the candidate anchor CAPTURED at the start of this window
+	# (the *_CANDIDATE globals set by reconcile_and_compute_owed), not one
+	# recomputed now. A long test can run for many hours -- recomputing
+	# candidate_anchor_for() at completion time risks landing on a
+	# different anchor if a weekly/monthly/quarterly boundary was crossed
+	# mid-run, which would misfile which anchor this run actually
+	# satisfies. The anchor that was owed at window start is always the
+	# one that gets closed.
+	task="$1"; result="$2"
+	case "$task" in
+		short) candidate="$SHORT_CANDIDATE" ;;
+		scrub) candidate="$SCRUB_CANDIDATE" ;;
+		long)  candidate="$LONG_CANDIDATE" ;;
+	esac
+	state_lock_acquire
+	load_state_fresh
+	if [ "$result" = "satisfied" ]; then
+		target="$candidate"
+		if [ "$task" = "short" ]; then
+			target="$(short_close_target)"
+		fi
+		# Never move an anchor backward (a skip or an earlier early credit
+		# may already hold a later one).
+		if [ "$target" -gt "$(task_anchor_ts "$task")" ]; then
+			set_task_anchor "$task" "$target"
+		fi
+		set_task_disp "$task" "satisfied"
+		set_task_failcount "$task" 0
+		if [ "$task" = "long" ]; then
+			cnt=0
+			drv="$(list_drives || true)"
+			[ -n "$drv" ] && cnt="$(printf '%s\n' "$drv" | grep -c .)"
+			LONG_DRIVE_COUNT="$cnt"
+			# A completed long test satisfies short for that week too
+			# (replacement rule -- physically a superset). Same
+			# captured-at-window-start candidate, same reasoning as above.
+			# Never backward: an early-credited short may already hold the
+			# next Sunday.
+			if [ "$SHORT_CANDIDATE" -gt "$SHORT_ANCHOR_TS" ]; then
+				set_task_anchor short "$SHORT_CANDIDATE"
+			fi
+			set_task_disp short "satisfied"
+			set_task_failcount short 0
+		fi
+	elif [ "$result" = "failed" ]; then
+		# BUG-042: this arm existed in the contract ("satisfied|failed")
+		# and in the persisted fail-count fields, but nothing ever called
+		# it and nothing ever incremented a count -- the whole cross-night
+		# retry model (fail -> count++ -> retry next night -> cap at
+		# RETRY_CAP) was dead code. Anchor deliberately NOT closed: the
+		# work is still owed until it succeeds or caps out.
+		fc="$(task_failcount "$task")"
+		fc=$((fc + 1))
+		set_task_failcount "$task" "$fc"
+		if [ "$fc" -eq "$RETRY_CAP" ]; then
+			# Cap engagement must be loud (the 0.7 gate silently stops
+			# owing a capped task): one event at the transition, so the
+			# operator knows automatic attempts have stopped.
+			log_event 2 "$task failed $fc nights running -- retry cap reached, no further automatic attempts this cycle (run '$task' --force to override)"
+		fi
+	fi
+	set_task_forced "$task" 0
+	commit_state "$(build_state_content)" || journal_log "could not persist $task result"
+	state_lock_release
+}
+
+# Epoch of the last COMPLETED scrub, parsed from the status scan line
+# ("scrub repaired ... on Mon Aug  4 19:33:55 2026"). Used to reconcile a
+# suspect scrub start by observation (BUG-001): a timeout-killed `zpool
+# scrub` may have reached the kernel and run anyway -- possibly to
+# completion before we ever look. Prints nothing on no-parse.
+last_scrub_end_epoch() {
+	line="$(zpool_status_text | grep -i 'scan:.*scrub repaired')" || return 1
+	enddate="$(printf '%s' "$line" | sed -n 's/.* on \(.*\)$/\1/p')"
+	[ -n "$enddate" ] || return 1
+	date -d "$enddate" +%s 2>/dev/null
+}
+
+# Scrub phase (step 3): issue, classify, poll to completion. Never -p/-s
+# except at operator request (handled elsewhere).
+run_scrub_phase() {
+	echo "scrub" > "$CURRENT_PHASE_FILE" 2>/dev/null
+	scrub_phase_start="$(now_epoch)"
+	out="$($TIMEOUT_BIN 30 "$ZPOOL" scrub "$POOL" 2>&1)"
+	rc=$?
+	# start_suspect: rc says the issue command failed, but rc is NOT
+	# trustworthy here -- timeout's SIGTERM cannot pre-empt an ioctl that
+	# already reached the kernel, so rc=124 coexists with a scrub that ran
+	# fine (BUG-001, observed live: the 52-67s cold-wake case). Never log
+	# the failure now; reconcile by observation after the poll loop.
+	start_suspect=0
+	if [ "$rc" -ne 0 ]; then
+		if printf '%s' "$out" | grep -qi 'currently scrubbing\|already in progress'; then
+			: # a scrub is already running -- observation reconciliation covers it
+		else
+			start_suspect=1
+		fi
+	fi
+	# TIMER_PLAN.md item 6: immediate write on phase-start, before the poll
+	# loop -- min_pct/eta_epoch both omitted (item 5/6 compose): zpool needs
+	# some scan activity before its "to go" estimate is available, so
+	# neither field has a real reading yet at this instant.
+	publish_maint_active scrub "" ""
+	while :; do
+		# Tri-state poll (BUG-006): 1 = definitely no scan -> done; 0 or
+		# 2 (running / UNKNOWN) -> keep polling. The old boolean read a
+		# 30s status stall as "scrub finished", marked an unfinished scrub
+		# satisfied, and stacked the long-test phase on top of it.
+		scan_check; sc=$?
+		[ "$sc" -eq 1 ] && break
+		notify_watchdog
+		# Yield only on a DEFINITE resilver (rc 0). Unknown (rc 2) must
+		# not preempt -- the next cycle resolves it either way.
+		if resilver_check; then
+			journal_log "scrub yielded to resilver"
+			rm -f "$CURRENT_PHASE_FILE" 2>/dev/null
+			return 2   # preempted, not our scrub's completion
+		fi
+		if newly_deferred scrub; then
+			# suspend and skip map onto DIFFERENT, MUTUALLY EXCLUSIVE zpool
+			# primitives (question 4(k)) -- suspend means "resume later" so
+			# it must PAUSE (preserve scan position); skip means "abandon
+			# this cycle" so it CANCELS. Issuing both (cancel then pause)
+			# would destroy a suspended scrub's progress, which is exactly
+			# what pause exists to prevent -- decide which ONE applies
+			# before issuing anything.
+			# BUG-012: the old `|| true` never looked at the exit code at
+			# all, then told the annunciator the scrub was aborted even
+			# when the pause/cancel command failed and the scrub kept
+			# running unobserved. Say which actually happened.
+			susp="$(task_suspend scrub)"
+			if [ "$susp" -gt "$(now_epoch)" ]; then
+				if $TIMEOUT_BIN 30 "$ZPOOL" scrub -p "$POOL" >/dev/null 2>&1; then
+					log_event 1 "scrub aborted (suspended) -- suspend issued mid-run"
+				else
+					log_event 2 "scrub suspend requested mid-run but 'zpool scrub -p' FAILED -- the scrub may still be running; re-issue by hand"
+				fi
+			else
+				if $TIMEOUT_BIN 30 "$ZPOOL" scrub -s "$POOL" >/dev/null 2>&1; then
+					log_event 1 "scrub aborted (skipped) -- skip issued mid-run"
+				else
+					log_event 2 "scrub skip requested mid-run but 'zpool scrub -s' FAILED -- the scrub may still be running; re-issue by hand"
+				fi
+			fi
+			rm -f "$CURRENT_PHASE_FILE" 2>/dev/null
+			return 1
+		fi
+		# TIMER_PLAN.md item 3 (the item 8 collision fix): re-parse BOTH
+		# min_pct and eta_epoch fresh every cycle for scrub -- unlike
+		# self-test's fixed-at-phase-start eta_epoch, zpool's own "to go"
+		# estimate legitimately changes as the scan progresses. Omit both
+		# together on any unreadable cycle (item 5/8), never partially.
+		scrub_row="$(parse_scrub_progress "$(zpool_status_text)")"
+		if [ -n "$scrub_row" ]; then
+			scrub_pct="$(printf '%s' "$scrub_row" | cut -d' ' -f1)"
+			scrub_eta_s="$(printf '%s' "$scrub_row" | cut -d' ' -f2)"
+			publish_maint_active scrub "$scrub_pct" "$(($(now_epoch) + scrub_eta_s))"
+		else
+			publish_maint_active scrub "" ""
+		fi
+		sleep "$POLL_INTERVAL"
+	done
+	rm -f "$CURRENT_PHASE_FILE" 2>/dev/null
+	# Suspect-start reconciliation (BUG-001/BUG-002/BUG-041 scrub side).
+	# Reaching here means no scan is running. If the issue command's rc was
+	# bad, ask the pool what actually happened rather than trusting rc: a
+	# completion stamped at-or-after this phase's start means the scrub ran
+	# fine despite the rc (BUG-001's exact observed case -- rc=124, scrub
+	# done in 1s). No fresh completion means it genuinely never started:
+	# say so with the rc and the timeout named (BUG-002's empty-field fix)
+	# and return failure so the caller does NOT mark the anchor satisfied
+	# (BUG-041 -- the old code fell through to `return 0` here).
+	if [ "$start_suspect" -eq 1 ]; then
+		end_ep="$(last_scrub_end_epoch || true)"
+		if [ -n "$end_ep" ] && [ "$end_ep" -ge $((scrub_phase_start - 60)) ]; then
+			journal_log "scrub issue rc=$rc was a false alarm -- pool reports completion at $end_ep, reconciled by observation"
+		else
+			if [ "$rc" -eq 124 ]; then
+				log_event 2 "scrub could not start: zpool scrub killed by 30s timeout and the pool shows no scrub since phase start"
+			else
+				log_event 2 "scrub could not start (rc=$rc): ${out:-command produced no output}"
+			fi
+			return 1
+		fi
+	fi
+	return 0
+}
+
+# Self-test phase (steps 4-6): $1 = short|long
+run_selftest_phase() {
+	test_type="$1"
+	phase_start="$(now_epoch)"
+	echo "$test_type" > "$CURRENT_PHASE_FILE" 2>/dev/null
+	drives="$(list_drives || true)"
+	if [ -z "$drives" ]; then
+		# No drives enumerated at all -- do NOT let the caller mark this
+		# anchor satisfied (an earlier version returned bare `0` here with
+		# no stdout, which the caller's `[ "$res" = DEFERRED ]` check reads
+		# as "not deferred" -> falsely marks satisfied having tested
+		# nothing). Borrow the DEFERRED signal purely to withhold
+		# satisfaction; this is not a resilver/suspend-style deferral, so
+		# say why separately in the journal.
+		journal_log "$test_type test phase: no drives enumerated, nothing tested"
+		rm -f "$CURRENT_PHASE_FILE" 2>/dev/null
+		echo "DEFERRED"
+		return
+	fi
+
+	OLDIFS=$IFS; IFS='
+'
+	pending=""
+	deliberate_abort=0
+	# Half 2 ETA (item 6: "free for self-test"): MAX advertised duration
+	# across the drives we're about to track, in whole minutes. Same drive
+	# item 1's min%-done aggregation is expected to resolve to (the slowest
+	# rated drive) -- if they ever disagree, that's a bug per the doc.
+	phase_eta_min_max=""
+
+	for d in $drives; do
+		[ -n "$d" ] || continue
+		cout="$($TIMEOUT_BIN 20 "$SMARTCTL" -c "$d" 2>/dev/null)"
+		d_min="$(smartctl_advertised_minutes "$cout" "$test_type")"
+		# BUG-045: an EMPTY -c read (20s timeout, transient error recovery)
+		# used to fall through this grep and reach the `-t` below -- which
+		# on ATA ABORTS any running test and starts a new one. The comment's
+		# own protected case (a reboot-resumed long test) was the victim: a
+		# 14h test at 90% thrown away because one status poll stalled.
+		# Unreadable = unknown, and unknown must never earn a destructive
+		# command: route to the retry machinery instead.
+		if [ -z "$cout" ]; then
+			journal_log "$test_type phase: $d -c read empty/timed out -- NOT issuing -t (may already be testing); retry candidate"
+			pending="$pending
+$d - retry0"
+			phase_eta_min_max="$(update_max "$phase_eta_min_max" "$d_min")"
+			continue
+		fi
+		if printf '%s' "$cout" | grep -qi 'self-test routine in progress\|in progress,'; then
+			# item 3: already testing (e.g. reboot-resumed) -- skip, never -t force
+			continue
+		fi
+		preout="$($TIMEOUT_BIN 20 "$SMARTCTL" -l selftest "$d" 2>/dev/null)"
+		# BUG-046: an empty pre-read (timeout) used to leave presig="-",
+		# which at classification time made the drive's OLD completed row
+		# (last quarter's) compare as "fresh" -> PASS for a test that was
+		# never issued. An unreadable log is unknown -- retry, don't issue.
+		if [ -z "$preout" ]; then
+			journal_log "$test_type phase: $d pre-test selftest-log read empty/timed out -- deferring issue; retry candidate"
+			pending="$pending
+$d - retry0"
+			phase_eta_min_max="$(update_max "$phase_eta_min_max" "$d_min")"
+			continue
+		fi
+		prerow="$(newest_selftest_row "$preout")"
+		presig="-"
+		[ -n "$prerow" ] && presig="$(selftest_signature "$prerow")"
+
+		tout="$($TIMEOUT_BIN 20 "$SMARTCTL" -t "$test_type" "$d" 2>&1)"
+		trc=$?
+		bit012=$((trc & 7))
+		if [ "$bit012" -ne 0 ]; then
+			# did not issue -- INCOMPLETE / retry candidate, not a run failure
+			journal_log "smartctl -t $test_type $d: did not issue (status=$trc): $tout"
+			pending="$pending
+$d $presig retry0"
+			phase_eta_min_max="$(update_max "$phase_eta_min_max" "$d_min")"
+			continue
+		fi
+		pending="$pending
+$d $presig 0"
+		phase_eta_min_max="$(update_max "$phase_eta_min_max" "$d_min")"
+	done
+	IFS=$OLDIFS
+
+	# TIMER_PLAN.md item 6: immediate write on phase-start, before the wait
+	# loop below -- min_pct omitted (no poll has run yet, composes with item
+	# 5), eta_epoch free (a fixed hardware constant, known the instant the
+	# phase starts). PHASE_ETA_EPOCH is carried forward unchanged by every
+	# per-cycle publish below (item 3: rewriting the same value every cycle
+	# is harmless, not a recompute -- that rule is scrub-specific, not this).
+	PHASE_ETA_EPOCH=""
+	if [ -n "$phase_eta_min_max" ] && [ -n "$(printf '%s' "$pending" | tr -d '[:space:]')" ]; then
+		# strip_lz: smartctl-derived number reaching $(( )) -- a zero-padded
+		# value is a fatal "Illegal number" octal abort under dash, the trap
+		# strip_lz exists for and every other external numeric already gets
+		# (BUG-050d). smartctl space-pads today; belt-and-braces.
+		PHASE_ETA_EPOCH=$((phase_start + $(strip_lz "$phase_eta_min_max") * 60))
+	fi
+	publish_maint_active "$test_type" "" "$PHASE_ETA_EPOCH"
+
+	# Wait loop -- covers both short (~1 min) and long (~15.5 h nominal).
+	# NOTE: drives finish at different times (8 running in parallel almost
+	# never all land in the same poll cycle). A drive that stops being "in
+	# progress" is moved into $finished for classification below THE
+	# MOMENT it is observed done -- it must never simply be dropped from
+	# $pending, or every drive except whichever ones happen to still be
+	# running in the FINAL poll cycle silently never gets classified,
+	# retried, or counted (an earlier version of this loop had exactly
+	# that bug: it only reclassified whatever was left in $pending at
+	# loop-exit).
+	max_stall=$STALL_CYCLES
+	stall_counter=0
+	last_progress=""
+	finished=""
+	while :; do
+		notify_watchdog
+
+		# Definite resilver only (rc 0): aborting 8 running self-tests on
+		# an UNKNOWN (a mere status stall) would throw away hours of test
+		# progress for nothing. Unknown resolves next cycle.
+		if resilver_check; then
+			OLDIFS=$IFS; IFS='
+'
+			for p in $pending; do
+				[ -n "$p" ] || continue
+				dev="$(printf '%s' "$p" | cut -d' ' -f1)"
+				$TIMEOUT_BIN 20 "$SMARTCTL" -X "$dev" >/dev/null 2>&1 || true
+			done
+			IFS=$OLDIFS
+			log_event 1 "resilver started, maintenance deferred"
+			deliberate_abort=1
+			break
+		fi
+
+		if newly_deferred "$test_type"; then
+			OLDIFS=$IFS; IFS='
+'
+			for p in $pending; do
+				[ -n "$p" ] || continue
+				dev="$(printf '%s' "$p" | cut -d' ' -f1)"
+				$TIMEOUT_BIN 20 "$SMARTCTL" -X "$dev" >/dev/null 2>&1 || true
+			done
+			IFS=$OLDIFS
+			susp="$(task_suspend "$test_type")"
+			if [ "$susp" -gt "$(now_epoch)" ]; then
+				log_event 1 "$test_type test aborted; suspended until $(fmt_date "$susp")"
+			else
+				nd="$(next_due_for "$test_type" "$(now_epoch)")"
+				log_event 1 "$test_type test aborted and skipped; next $test_type due $(fmt_date "$nd")"
+			fi
+			deliberate_abort=1
+			break
+		fi
+
+		still_pending=""
+		any_running=0
+		progress_sample=""
+		# Item 5: this cycle's min_pct is unreadable if ANY pending drive's
+		# smartctl -c call fails/times out (no output) OR confirms "in
+		# progress" but the %-remaining regex finds no match. Not sticky --
+		# reset every cycle, so one bad read never latches.
+		cyc_unreadable=0
+		cyc_max_remain=""
+		OLDIFS=$IFS; IFS='
+'
+		for p in $pending; do
+			[ -n "$p" ] || continue
+			dev="$(printf '%s' "$p" | cut -d' ' -f1)"
+			presig="$(printf '%s' "$p" | cut -d' ' -f2)"
+			cout="$($TIMEOUT_BIN 20 "$SMARTCTL" -c "$dev" 2>/dev/null)"
+			# BUG-007: an empty -c read (timeout, transient recovery) used
+			# to fall through the grep below and route a still-testing
+			# drive into $finished -- where classification could reissue
+			# the test on a drive still running its original one.
+			# Unreadable = unknown = still pending; the next cycle
+			# resolves it.
+			if [ -z "$cout" ]; then
+				cyc_unreadable=1
+				any_running=1
+				still_pending="$still_pending
+$p"
+				continue
+			fi
+			if printf '%s' "$cout" | grep -qi 'in progress'; then
+				any_running=1
+				pct="$(printf '%s' "$cout" | grep -oE '[0-9]+% remaining|[0-9]+% of test remaining' | head -n1)"
+				progress_sample="$progress_sample $dev:$pct"
+				still_pending="$still_pending
+$p"
+				pctnum="$(printf '%s' "$pct" | grep -oE '^[0-9]+')"
+				if [ -z "$pctnum" ]; then
+					cyc_unreadable=1
+				else
+					cyc_max_remain="$(update_max "$cyc_max_remain" "$pctnum")"
+				fi
+			else
+				# this drive is done as of THIS cycle -- classify later,
+				# never dropped.
+				finished="$finished
+$p"
+			fi
+		done
+		IFS=$OLDIFS
+
+		if [ "$any_running" -eq 0 ]; then
+			pending=""
+			break
+		fi
+
+		# TIMER_PLAN.md item 1: min%-DONE across drives = 100 - the LARGEST
+		# %-remaining among this cycle's readable pending drives (the
+		# slowest drive to finish is the true "all done" fraction; smartctl
+		# -c reports remaining%, not done%, per the facts -- 0xF9 = 90%
+		# REMAINING). Omit the whole field on any unreadable drive (item 5)
+		# rather than average around it -- that would overstate progress.
+		cyc_min_pct=""
+		if [ "$cyc_unreadable" -eq 0 ] && [ -n "$cyc_max_remain" ]; then
+			# strip_lz: same BUG-050d guard as PHASE_ETA_EPOCH above.
+			cyc_min_pct=$((100 - $(strip_lz "$cyc_max_remain")))
+		fi
+		publish_maint_active "$test_type" "$cyc_min_pct" "$PHASE_ETA_EPOCH"
+
+		# progress-based stall detection (long test only; short is ~1
+		# min and needs none of this)
+		if [ "$test_type" = "long" ]; then
+			if [ "$progress_sample" = "$last_progress" ]; then
+				stall_counter=$((stall_counter + 1))
+			else
+				stall_counter=0
+				last_progress="$progress_sample"
+			fi
+			if [ "$stall_counter" -ge "$max_stall" ]; then
+				busy=0
+				iostat="$($TIMEOUT_BIN 15 "$ZPOOL" iostat "$POOL" 1 2 2>/dev/null | tail -n1)"
+				# BUG-018: empty output means `zpool iostat` ITSELF timed
+				# out -- and the condition most likely to cause that (a
+				# genuinely busy/slow pool) is exactly what the old code
+				# misclassified as "idle pool", routing the message to the
+				# less-visible journal-only channel. Unknown counts as busy.
+				if [ -z "$iostat" ] || ! printf '%s' "$iostat" | grep -qE '^\S+\s+\S+\s+\S+\s+\S+\s+0\s+0'; then
+					busy=1
+				fi
+				if [ "$busy" -eq 1 ]; then
+					log_event 2 "long test could not complete, pool busy"
+				else
+					journal_log "long test stalled with an idle pool -- possible stuck drive"
+				fi
+				# the drives still in $still_pending never produced a fresh
+				# terminal entry -- they are INCOMPLETE retry candidates,
+				# same as anything in $finished that classifies that way.
+				finished="$finished$still_pending"
+				pending=""
+				break
+			fi
+		fi
+
+		pending="$still_pending"
+		sleep "$POLL_INTERVAL"
+	done
+
+	if [ "$deliberate_abort" -eq 1 ]; then
+		rm -f "$CURRENT_PHASE_FILE" 2>/dev/null
+		echo "DEFERRED"
+		return
+	fi
+
+	# Classify each drive; retry incompletes (wrinkle #1), bounded and
+	# never for a deliberately-aborted drive (none here, since a deliberate
+	# abort short-circuits above).
+	retry_max=$SHORT_RETRY_MAX
+	[ "$test_type" = "long" ] && retry_max=$LONG_RETRY_MAX
+
+	# Classify every drive that finished (dev, pre-test-signature pairs) --
+	# ONE `-l selftest` read each (never polled in a loop; `-c` already
+	# did the polling). $pending is empty here by construction: every
+	# drive that stopped running was moved into $finished the moment it
+	# was observed done, whether that was mid-loop or at final exit.
+	incomplete_list=""
+	OLDIFS=$IFS; IFS='
+'
+	for p in $finished; do
+		[ -n "$p" ] || continue
+		dev="$(printf '%s' "$p" | cut -d' ' -f1)"
+		presig="$(printf '%s' "$p" | cut -d' ' -f2)"
+		postout="$($TIMEOUT_BIN 20 "$SMARTCTL" -l selftest "$dev" 2>/dev/null)"
+		postrow="$(newest_selftest_row "$postout")"
+		cls="$(classify_result "$presig" "$postrow")"
+		if [ "$cls" = "INCOMPLETE" ]; then
+			incomplete_list="$incomplete_list
+$dev $presig 0"
+		fi
+		# PASS needs no report; DEFINITIVE is reported by the smart feeder
+		# at sev 3 (step 7), never duplicated here.
+	done
+	IFS=$OLDIFS
+
+	attempt=0
+	while [ -n "$(printf '%s' "$incomplete_list" | tr -d '[:space:]')" ] && [ "$attempt" -lt "$retry_max" ]; do
+		if [ "$test_type" = "long" ]; then
+			elapsed=$(( $(now_epoch) - RUN_START_EPOCH ))
+			remaining=$((TIMEOUT_START_SEC - elapsed))
+			[ "$remaining" -lt $((16 * 3600)) ] && break
+		fi
+		attempt=$((attempt + 1))
+		retry_pending=""
+		retry_carry=""
+		OLDIFS=$IFS; IFS='
+'
+		for p in $incomplete_list; do
+			[ -n "$p" ] || continue
+			dev="$(printf '%s' "$p" | cut -d' ' -f1)"
+			preout="$($TIMEOUT_BIN 20 "$SMARTCTL" -l selftest "$dev" 2>/dev/null)"
+			# BUG-046 (retry-round instance): an empty pre-read leaves
+			# presig="-", making the drive's OLD completed row classify as
+			# a fresh PASS for a test never issued. Unreadable = skip this
+			# round, but CARRY the drive (a skipped drive must stay
+			# incomplete -- dropping it from the rebuild would silently
+			# read as resolved).
+			if [ -z "$preout" ]; then
+				journal_log "$test_type retry: $dev selftest-log read empty/timed out -- not reissuing this round"
+				retry_carry="$retry_carry
+$p"
+				continue
+			fi
+			prerow="$(newest_selftest_row "$preout")"
+			presig="-"; [ -n "$prerow" ] && presig="$(selftest_signature "$prerow")"
+			$TIMEOUT_BIN 20 "$SMARTCTL" -t "$test_type" "$dev" >/dev/null 2>&1
+			retry_pending="$retry_pending
+$dev $presig 0"
+		done
+		IFS=$OLDIFS
+		# wait for this retry round (bounded, same style as above, short loop)
+		waiting="$retry_pending"
+		rounds=0
+		while [ -n "$(printf '%s' "$waiting" | tr -d '[:space:]')" ] && [ "$rounds" -lt 2000 ]; do
+			notify_watchdog
+			still=""
+			OLDIFS=$IFS; IFS='
+'
+			for p in $waiting; do
+				[ -n "$p" ] || continue
+				dev="$(printf '%s' "$p" | cut -d' ' -f1)"
+				cout="$($TIMEOUT_BIN 20 "$SMARTCTL" -c "$dev" 2>/dev/null)"
+				printf '%s' "$cout" | grep -qi 'in progress' && still="$still
+$p"
+			done
+			IFS=$OLDIFS
+			waiting="$still"
+			# BUG-053: keep the active record's ts fresh through the retry
+			# round -- poll.lua distrusts an active record older than 300s
+			# and drops the timer element to "N/A" for the whole hours-long
+			# retry of a live run otherwise (min_pct deliberately omitted:
+			# a retry round has no meaningful all-drives fraction).
+			publish_maint_active "$test_type" "" "$PHASE_ETA_EPOCH"
+			[ -n "$(printf '%s' "$waiting" | tr -d '[:space:]')" ] && sleep "$POLL_INTERVAL"
+			rounds=$((rounds + 1))
+		done
+		incomplete_list="$retry_carry"
+		OLDIFS=$IFS; IFS='
+'
+		for p in $retry_pending; do
+			[ -n "$p" ] || continue
+			dev="$(printf '%s' "$p" | cut -d' ' -f1)"
+			presig="$(printf '%s' "$p" | cut -d' ' -f2)"
+			postout="$($TIMEOUT_BIN 20 "$SMARTCTL" -l selftest "$dev" 2>/dev/null)"
+			postrow="$(newest_selftest_row "$postout")"
+			cls="$(classify_result "$presig" "$postrow")"
+			[ "$cls" = "INCOMPLETE" ] && incomplete_list="$incomplete_list
+$dev $presig 0"
+		done
+		IFS=$OLDIFS
+	done
+
+	# Anything still incomplete after retries: ONE event per drive.
+	any_incomplete=0
+	OLDIFS=$IFS; IFS='
+'
+	for p in $incomplete_list; do
+		[ -n "$p" ] || continue
+		any_incomplete=1
+		dev="$(printf '%s' "$p" | cut -d' ' -f1)"
+		log_event 2 "drive ${dev##*/} self-test could not complete after $((attempt + 1)) attempts (flaky drive?)"
+	done
+	IFS=$OLDIFS
+
+	rm -f "$CURRENT_PHASE_FILE" 2>/dev/null
+	# BUG-041 (self-test side): "DONE" used to mean "the phase ran", and
+	# the caller read anything != DEFERRED as satisfied -- so a night where
+	# every drive classified INCOMPLETE after retry exhaustion still closed
+	# the anchor, silencing the very retry the sev-2 above announces.
+	# FAILED = at least one drive never produced a completed test; the
+	# caller marks the task failed (fail count++, anchor stays open) and
+	# the cross-night retry model (wrinkle #4) finally does its job.
+	if [ "$any_incomplete" -eq 1 ]; then
+		echo "FAILED"
+	else
+		echo "DONE"
+	fi
+}
+
+run_maintenance_window() {
+	now="$1"
+	RUN_START_EPOCH="$now"
+
+	tasks=""
+	[ "$OWED_SHORT" -eq 1 ] && tasks="short"
+	[ "$OWED_SCRUB" -eq 1 ] && tasks="${tasks:+$tasks,}scrub"
+	[ "$OWED_LONG" -eq 1 ] && tasks="${tasks:+$tasks,}long"
+
+	: > "$RUN_SENTINEL" 2>/dev/null || true
+	rm -f "$SUCCESS_MARKER" 2>/dev/null
+	write_run_started "$tasks" || journal_log "could not write persistent run-started key"
+
+	# BUG-051: beat at window OPEN, not only at the end. With an end-only
+	# beat, a run of duration D makes the heartbeat gap 24h+D, and the
+	# panel's 30h allowance greys the events annunciator mid-run for any
+	# D > 6h -- the measured long test is 14.5h, so every healthy quarterly
+	# night used to grey (masked on 2026-08-04 only because a latched false
+	# sev-2 painted over it). With a start beat the mid-run age peaks at D
+	# itself, comfortably inside the allowance for any sane run.
+	beat_heartbeat "$now"
+
+	deferred=0
+
+	# BUG-041/BUG-042 wiring: FAILED (and a scrub rc=1) now route to
+	# `mark_task_result <task> failed` -- fail count increments, the anchor
+	# stays open, and the 0.7 retry-cap gate (RETRY_CAP=3) becomes live
+	# code for the first time. A failure still stops the window (deferred=1)
+	# exactly as a deferral does: if the pool couldn't scrub, piling the
+	# long test on top is not an improvement.
+	if [ "$OWED_SHORT" -eq 1 ]; then
+		res="$(run_selftest_phase short)"
+		if [ "$res" = "DEFERRED" ]; then
+			deferred=1
+		elif [ "$res" = "FAILED" ]; then
+			mark_task_result short failed
+			deferred=1
+		else
+			mark_task_result short satisfied
+		fi
+	fi
+
+	if [ "$deferred" -eq 0 ] && [ "$OWED_SCRUB" -eq 1 ]; then
+		run_scrub_phase
+		rc=$?
+		if [ "$rc" -eq 0 ]; then
+			mark_task_result scrub satisfied
+		elif [ "$rc" -eq 2 ]; then
+			deferred=1
+		else
+			mark_task_result scrub failed
+			deferred=1
+		fi
+	fi
+
+	if [ "$deferred" -eq 0 ] && [ "$OWED_LONG" -eq 1 ]; then
+		res="$(run_selftest_phase long)"
+		if [ "$res" = "DEFERRED" ]; then
+			deferred=1
+		elif [ "$res" = "FAILED" ]; then
+			mark_task_result long failed
+			deferred=1
+		else
+			mark_task_result long satisfied
+		fi
+	fi
+
+	# Step 7: capture results while drives are still up. Tolerate a
+	# nonzero exit -- GATE_FAILED is a deliberate withhold, never a run
+	# failure. Never set -e across this step.
+	$TIMEOUT_BIN 60 "$SYSTEMCTL" start nas-events-smart.service >/dev/null 2>&1 || true
+
+	# Step 8: success marker + clear sentinel + clear run-started key.
+	: > "$SUCCESS_MARKER" 2>/dev/null || true
+	rm -f "$RUN_SENTINEL" 2>/dev/null
+	clear_run_started || journal_log "could not clear run-started key"
+
+	beat_heartbeat "$(now_epoch)"
+}
+
+# ---------------------------------------------------------------------
+# Step 0 / service entrypoint
+# ---------------------------------------------------------------------
+
+service_main() {
+	$SYSTEMD_NOTIFY --ready 2>/dev/null || true
+
+	# 0.0 -- BUG-072: wait for the clock before anything else. The
+	# Persistent=true boot catch-up fires seconds after boot, ahead of
+	# timesyncd's first sync; declining at once spent the only catch-up
+	# on a run that could do nothing, and the heartbeat aged out until
+	# the next 03:00. Waits BEFORE the run lock, so nas-backup's
+	# try-lock is never blocked by a sleeping run. On timeout: decline,
+	# write nothing (step 0.1's rule).
+	if ! wait_for_clock; then
+		journal_log "declined: clock not NTP-synchronized after ${CLOCK_WAIT_S}s wait"
+		exit 0
+	fi
+
+	if ! acquire_run_lock; then
+		# BUG-052: beat before declining. nas-backup takes this same lock
+		# across its whole capture and both timers fire 03:00 -- losing the
+		# race with NO beat made the gap 48h and greyed the panel's maint
+		# element for ~18h the next day. The heartbeat contract says
+		# declines beat; the one exception is an unsynced clock, honored
+		# here too (never persist a timestamp from an untrusted clock).
+		clock_synced && beat_heartbeat "$(now_epoch)"
+		exit 0   # another run holds the whole-run lock
+	fi
+
+	now="$(now_epoch)"
+
+	# 0.1 -- clock assertion. On failure: exit 0, write NOTHING, journal only.
+	if ! clock_synced; then
+		journal_log "declined: clock not NTP-synchronized"
+		exit 0
+	fi
+
+	# 0.1b -- BUG-074: move acknowledged health-events lines to the archive.
+	# Never fails the run; see archive_health_events.
+	archive_health_events
+
+	load_state_fresh
+
+	# 0.2 -- surviving run-started key
+	state_lock_acquire
+	load_state_fresh
+	if [ -n "${RUN_STARTED:-}" ]; then
+		log_event 2 "maintenance run interrupted or state write failed, no clean shutdown"
+		RUN_STARTED=""
+		commit_state "$(build_state_content)" || journal_log "could not clear stale run-started key"
+	fi
+	state_lock_release
+
+	# 0.3 -- resilver gate: defer the whole window, no event, no sentinel.
+	# Fail CLOSED (BUG-008): rc 2 (status unavailable) must defer exactly
+	# like a confirmed resilver -- the old boolean read a 30s status stall
+	# as "no resilver" and started scrub/self-tests on a pool that might be
+	# actively resilvering, silently. And BEAT before declining (BUG-049):
+	# a resilver is a multi-day condition, and nightly no-beat declines
+	# used to age the heartbeat past its allowance and grey the panel's
+	# maint element in the middle of a drive replacement -- the contract
+	# comment above beat_heartbeat says declines beat, and this one didn't.
+	resilver_check; rgate=$?
+	if [ "$rgate" -ne 1 ]; then
+		if [ "$rgate" -eq 0 ]; then
+			journal_log "declined: resilver in progress"
+		else
+			journal_log "declined: pool status unavailable, cannot rule out a resilver"
+		fi
+		beat_heartbeat "$now"
+		exit 0
+	fi
+
+	# 0.4 -- bootstrap
+	if [ ! -f "$STATE_FILE" ] || [ "$STATE_UNPARSEABLE" -eq 1 ]; then
+		was=0; [ "$STATE_UNPARSEABLE" -eq 1 ] && was=1
+		state_lock_acquire
+		bootstrap "$now" "$was"
+		state_lock_release
+		load_state_fresh
+	fi
+
+	# 0.5 -- hazard 2 escalation (after bootstrap, per the load-bearing order)
+	hazard2_escalation_check "$now"
+	load_state_fresh
+
+	# 0.6 -- reconcile from observation + compute owed (0.7 cap folded in)
+	reconcile_and_compute_owed "$now"
+
+	# 0.8 -- empty work list
+	if [ "$OWED_SHORT" -eq 0 ] && [ "$OWED_SCRUB" -eq 0 ] && [ "$OWED_LONG" -eq 0 ]; then
+		beat_heartbeat "$now"
+		exit 0
+	fi
+
+	run_maintenance_window "$now"
+	exit 0
+}
+
+# ---------------------------------------------------------------------
+# Operator subcommands
+# ---------------------------------------------------------------------
+
+# Writes to STDOUT, matching nas-backup's cmd_help: `nas-maint help` is
+# the operator's terminal reference, so it must be readable, pipeable and
+# pageable like any other output. The ERROR paths in the dispatch redirect it
+# to stderr themselves (`usage >&2`) -- diagnostics belong on stderr, a
+# requested help text does not. Changing this to a bare `>&2` again would put
+# `nas-maint help | less` back on an empty pipe.
+usage() {
+	cat <<'EOF'
+usage: nas-maint <command>
+       nas-maint suspend scrub|short|long [hours]
+       nas-maint skip    scrub|short|long
+       nas-maint run     scrub|short|long [--force]
+       nas-maint status
+       nas-maint log     [-n N] [--source SOURCE]
+       nas-maint ack
+       nas-maint replace <bay 1-8> [--force]
+                                   (guided drive swap, interactive; --force
+                                    only allows swapping during a scrub)
+       nas-maint scheduled-run   (systemd ExecStart; not for manual use --
+                                    it decides for itself what is owed)
+       nas-maint help    (also -h, --help)
+
+the health-events log is shared; SOURCE is any writer's own token
+(maint, smart, zpool, snapshot, ...), not a fixed list
+
+`log` is read-only and never acknowledges anything; `ack` is the only
+command that moves the panel's unread watermark. It deletes nothing --
+no log lines are removed and `zpool events -c` is never run.
+(`ack` was the standalone `clear-events` command until 2026-08-08.)
+EOF
+}
+
+validate_task() {
+	case "$1" in short|scrub|long) return 0 ;; *) return 1 ;; esac
+}
+
+cmd_suspend() {
+	task="${1:-}"; hours="${2:-$SUSPEND_CAP_H}"
+	if ! validate_task "$task"; then echo "nas-maint suspend: task must be short, scrub, or long" >&2; exit 2; fi
+	case "$hours" in ''|*[!0-9]*) echo "nas-maint suspend: hours must be a positive integer" >&2; exit 2 ;; esac
+	# All-digits is NOT enough, and the failure is worse than a crash. dash
+	# reads a leading zero as octal in $(( )): `08`/`09` abort
+	# `expiry=$((now + hours * HOUR))` outright with "Illegal number", but
+	# `010` and `020` are ACCEPTED as 8 h and 16 h -- a silent wrong answer
+	# on the one command whose entire job is to defer by an exact amount,
+	# confirmed live on both values before this line was written. strip_lz()
+	# is the same fix parse_scrub_progress() already applies to zpool's
+	# HH:MM:SS fields, reused rather than re-derived.
+	hours="$(strip_lz "$hours")"
+	if [ "$hours" -lt 1 ]; then
+		echo "nas-maint suspend: minimum suspension is 1 h" >&2
+		exit 2
+	fi
+	if [ "$hours" -gt "$SUSPEND_CAP_H" ]; then
+		# $SUSPEND_CAP_H, never a literal -- the cap is a decided value and a
+		# hardcoded "24" here would rot silently if it ever changed.
+		echo "nas-maint suspend: maximum suspension is ${SUSPEND_CAP_H} h; use 'skip $task' to defer the whole cycle" >&2
+		exit 2
+	fi
+
+	# Requirement 0: assert the clock BEFORE bootstrap, before anything
+	# that could write state -- not just service_main's step 0.1. Nothing
+	# took effect; no state file may be created (not "created then
+	# rejected").
+	if ! clock_synced; then
+		echo "nas-maint suspend: clock is not NTP-synchronized; refusing to record state" >&2
+		exit 1
+	fi
+
+	now="$(now_epoch)"
+	state_lock_acquire
+	load_state_fresh
+	ensure_bootstrapped
+	candidate="$(candidate_anchor_for "$task" "$now")"
+	anchor_ts="$(task_anchor_ts "$task")"
+	late="$(task_late_days "$task")"
+	owed=0
+	if [ "$anchor_ts" -lt "$candidate" ] && [ "$now" -le "$((candidate + late * DAY))" ]; then owed=1; fi
+	forced="$(task_forced "$task")"
+	if [ "$owed" -eq 0 ] && [ "$forced" -ne 1 ]; then
+		nd="$(next_due_for "$task" "$now")"
+		state_lock_release
+		echo "nas-maint suspend: $task is not currently due (next due $(fmt_date "$nd")); nothing to defer" >&2
+		exit 1
+	fi
+	expiry=$((now + hours * HOUR))
+	set_task_suspend "$task" "$expiry"
+	if ! commit_state "$(build_state_content)"; then
+		state_lock_release
+		echo "nas-maint suspend: could not record suspend $task: state write failed (disk full or read-only?)" >&2
+		exit 1
+	fi
+	state_lock_release
+
+	msg="$task test suspended until $(fmt_date "$expiry")"
+	late_limit=$((candidate + late * DAY))
+	if [ "$expiry" -gt "$late_limit" ]; then
+		msg="$msg -- this extends past the tolerance for the $(fmt_date "$candidate") anchor; that anchor will be recorded as missed."
+	fi
+	if [ -f "$CURRENT_PHASE_FILE" ] && [ "$(cat "$CURRENT_PHASE_FILE" 2>/dev/null)" = "$task" ]; then
+		echo "$task aborted; suspended until $(fmt_date "$expiry")"
+	else
+		echo "$msg"
+	fi
+}
+
+cmd_skip() {
+	task="${1:-}"
+	if ! validate_task "$task"; then echo "nas-maint skip: task must be short, scrub, or long" >&2; exit 2; fi
+
+	# Requirement 0 -- see cmd_suspend's comment: clock first, then
+	# bootstrap, then mutate. Nothing took effect on failure.
+	if ! clock_synced; then
+		echo "nas-maint skip: clock is not NTP-synchronized; refusing to record state" >&2
+		exit 1
+	fi
+
+	now="$(now_epoch)"
+	state_lock_acquire
+	load_state_fresh
+	ensure_bootstrapped
+	candidate="$(candidate_anchor_for "$task" "$now")"
+	anchor_ts="$(task_anchor_ts "$task")"
+	late="$(task_late_days "$task")"
+	owed=0
+	if [ "$anchor_ts" -lt "$candidate" ] && [ "$now" -le "$((candidate + late * DAY))" ]; then owed=1; fi
+	forced="$(task_forced "$task")"
+	if [ "$owed" -eq 0 ] && [ "$forced" -ne 1 ]; then
+		nd="$(next_due_for "$task" "$now")"
+		state_lock_release
+		echo "nas-maint skip: $task is not currently due (next due $(fmt_date "$nd")); nothing to defer" >&2
+		exit 1
+	fi
+	set_task_anchor "$task" "$candidate"
+	set_task_disp "$task" "skipped"
+	set_task_suspend "$task" 0
+	set_task_forced "$task" 0
+	if ! commit_state "$(build_state_content)"; then
+		state_lock_release
+		echo "nas-maint skip: could not record skip $task: state write failed (disk full or read-only?)" >&2
+		exit 1
+	fi
+	state_lock_release
+	# TIMER_PLAN.md Half 1 Publisher: skip is a MUTATING operator command --
+	# publish a fresh idle record right now, not waiting for the next
+	# nightly run's finalize. short is excluded from the file's own
+	# next-due choice (Half 1), regardless of which task was just skipped.
+	publish_maint_idle
+	nd="$(next_due_for "$task" "$now")"
+	if [ -f "$CURRENT_PHASE_FILE" ] && [ "$(cat "$CURRENT_PHASE_FILE" 2>/dev/null)" = "$task" ]; then
+		echo "$task aborted and cancelled; next $task due $(fmt_date "$nd")"
+	else
+		echo "$task test skipped; next $task due $(fmt_date "$nd")"
+	fi
+}
+
+# Mark a task forced (owed at the next window) and clear its deferrals --
+# the state half of `run`, shared with `replace`, which books a long test
+# for the new drive this way. Caller has already asserted the clock.
+# Returns 1 if the state write failed, having changed nothing.
+queue_task() {
+	qt_task="$1"
+	state_lock_acquire
+	load_state_fresh
+	ensure_bootstrapped
+	set_task_suspend "$qt_task" 0
+	set_task_forced "$qt_task" 1
+	if [ "$(task_disp "$qt_task")" = "skipped" ]; then
+		# reverse the skip -- the last-closed anchor no longer covers "now".
+		# Reset disp too (BUG-017): left at "skipped" with the anchor now
+		# -1, cmd_status's skipped branch rendered fmt_date(-1) -- a
+		# nonsensical 1969 date -- until the next window happened to run.
+		set_task_anchor "$qt_task" -1
+		set_task_disp "$qt_task" "pending"
+	fi
+	if ! commit_state "$(build_state_content)"; then
+		state_lock_release
+		return 1
+	fi
+	state_lock_release
+	# TIMER_PLAN.md Half 1 Publisher: queueing mutates state unconditionally
+	# (a previously-skipped anchor reverses right here) -- publish a fresh
+	# idle record, before any caller's force/no-force fork.
+	publish_maint_idle
+	return 0
+}
+
+cmd_run() {
+	task="${1:-}"; force=0
+	shift 2>/dev/null || true
+	# BUG-014: an unrecognized token used to be silently ignored -- a typo
+	# like `--forc` produced a confident "queued for tonight" message when
+	# the operator believed they had forced an immediate run. Given this
+	# codebase's own --force incident history, silent non-force when force
+	# was intended is the dangerous direction. Reject anything unknown.
+	for a in "$@"; do
+		if [ "$a" = "--force" ]; then
+			force=1
+		else
+			echo "nas-maint run: unknown argument '$a' (did you mean --force?)" >&2
+			exit 2
+		fi
+	done
+	if ! validate_task "$task"; then echo "nas-maint run: task must be short, scrub, or long" >&2; exit 2; fi
+
+	# Requirement 0 -- see cmd_suspend's comment: clock first, then
+	# bootstrap, then mutate. Nothing took effect on failure -- notably,
+	# `run --force` must not reach the `systemctl start` below either.
+	if ! clock_synced; then
+		echo "nas-maint run: clock is not NTP-synchronized; refusing to record state" >&2
+		exit 1
+	fi
+
+	if ! queue_task "$task"; then
+		echo "nas-maint run: could not record run $task: state write failed (disk full or read-only?)" >&2
+		exit 1
+	fi
+
+	if [ "$force" -ne 1 ]; then
+		echo "$task test cleared and queued for tonight 03:00"
+		return 0
+	fi
+
+	# Fail CLOSED on unknown (BUG-044): this is the operator-path twin of
+	# the service gate, and it is MOST likely to run during a resilver --
+	# a stalling drive is why a resilver is likely running, and the same
+	# stall is what makes `zpool status` time out.
+	resilver_check; rgate=$?
+	if [ "$rgate" -eq 0 ]; then
+		echo "resilver in progress -- $task test queued for the next window after the rebuild"
+		return 0
+	elif [ "$rgate" -eq 2 ]; then
+		echo "pool status unavailable -- cannot rule out a resilver; $task test queued for the next window instead" >&2
+		return 0
+	fi
+
+	# BUG-043: `systemctl start` on an already-active unit is a merged
+	# no-op that returns success -- the old code printed "starting now
+	# (forced)" BEFORE the start, so a force issued mid-window (a 14.5h
+	# long test, say) claimed an immediate start and silently started
+	# nothing. Check the truth first, message accordingly.
+	if [ -f "$CURRENT_PHASE_FILE" ]; then
+		echo "a maintenance window is ALREADY RUNNING ($(cat "$CURRENT_PHASE_FILE" 2>/dev/null || echo '?') phase) -- $task is recorded as forced and runs when the next window opens; nothing new started now"
+		return 0
+	fi
+	if $SYSTEMCTL start nas-maint.service; then
+		echo "$task test starting now (forced)"
+	else
+		echo "nas-maint run: systemctl start FAILED -- nothing started; $task remains forced for the next window" >&2
+		return 1
+	fi
+}
+
+cmd_status() {
+	now="$(now_epoch)"
+	load_state_fresh
+	# `status` is read-only (4(j)) so it cannot seed. Against an absent or
+	# unparseable state every anchor reads as last-closed -1, i.e. maximally
+	# overdue, and the look-ahead below would print PAST due dates and claim
+	# work is owed -- the "absent history read as overdue" failure that
+	# seed-forward bootstrap exists to prevent, shown straight to the operator.
+	# Report the uninitialised state instead of computing against it.
+	if [ ! -f "$STATE_FILE" ] || [ "$STATE_UNPARSEABLE" -eq 1 ]; then
+		if [ ! -f "$STATE_FILE" ]; then
+			echo "schedule not initialised -- no run has happened yet"
+		else
+			echo "schedule state unparseable -- will reseed on the next run"
+		fi
+		echo "next run seeds the schedule; nothing is owed until then"
+		resilver_check
+		case $? in
+			0) echo "blocked: resilver in progress" ;;
+			2) echo "note: pool status unavailable (a resilver cannot be ruled out)" ;;
+		esac
+		return 0
+	fi
+	for t in short scrub long; do
+		nd="$(next_due_for "$t" "$now")"
+		susp="$(task_suspend "$t")"
+		disp="$(task_disp "$t")"
+		line="$t: next due $(fmt_date "$nd")"
+		if [ "$susp" -gt "$now" ]; then
+			line="$line -- suspended until $(fmt_date "$susp")"
+		elif [ "$disp" = "skipped" ]; then
+			anchor="$(task_anchor_ts "$t")"
+			line="$line -- last cycle skipped ($(fmt_date "$anchor"))"
+		fi
+		echo "$line"
+	done
+	# What the next window would ACTUALLY do, from the same function the run
+	# uses -- never re-derived from the anchors. Re-deriving is what shipped in
+	# landing 1: `status` printed a next-due months away while the owed
+	# computation had already decided a long test for that night, because a
+	# separate window gate had re-opened the anchor.
+	RECONCILE_READONLY=1
+	reconcile_and_compute_owed "$now"
+	RECONCILE_READONLY=0
+	owed_list=""
+	[ "$OWED_SCRUB" -eq 1 ] && owed_list="scrub"
+	[ -n "$TEST" ] && owed_list="${owed_list:+$owed_list, }$TEST"
+	if [ -n "$owed_list" ]; then
+		echo "owed tonight: $owed_list${OWED_REASON:+ ($OWED_REASON)}"
+	else
+		echo "owed tonight: nothing"
+	fi
+
+	resilver_check
+	case $? in
+		0) echo "blocked: resilver in progress" ;;
+		2) echo "note: pool status unavailable (a resilver cannot be ruled out)" ;;
+	esac
+}
+
+cmd_log() {
+	n=""; src=""
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			-n)
+				# Under `set -u`, a bare trailing `-n` made "$2" abort the
+				# whole command with a raw `2: parameter not set` instead of
+				# a usage line. Check the count before touching $2.
+				[ $# -ge 2 ] || { echo "nas-maint log: -n requires a number" >&2; exit 2; }
+				n="$2"
+				# An unvalidated -n reached `tail -n "$n"`, whose error went to
+				# stderr while this function went on to print "no events found"
+				# and exit 0 -- a FALSE ALL-CLEAR on the operator's own audit
+				# command, which is the one place it must never happen.
+				# Confirmed live with `log -n abc` before this was written.
+				case "$n" in ''|*[!0-9]*) echo "nas-maint log: -n must be a positive integer" >&2; exit 2 ;; esac
+				n="$(strip_lz "$n")"   # `tail -n 010` is 10 lines, but keep one rule
+				[ "$n" -ge 1 ] || { echo "nas-maint log: -n must be at least 1" >&2; exit 2; }
+				shift 2 ;;
+			--source)
+				[ $# -ge 2 ] || { echo "nas-maint log: --source requires a value" >&2; exit 2; }
+				src="$2"
+				# Deliberately NOT whitelisted to maint|smart|zpool. The log is
+				# SHARED and its source set grows: nas-backup already emits
+				# `snapshot` (verified in its source), so a whitelist here would
+				# reject a legitimate filter the moment a new writer lands. Only
+				# emptiness is rejected -- an empty src means "no filter" to the
+				# awk below, so `--source ""` would silently print everything.
+				[ -n "$src" ] || { echo "nas-maint log: --source requires a non-empty value" >&2; exit 2; }
+				shift 2 ;;
+			*) echo "nas-maint log: unknown argument '$1'" >&2; exit 2 ;;
+		esac
+	done
+
+	dir="$(dirname "$LOG_FILE")"
+
+	# The temp-file ban covers EVERY temp file this component writes, not
+	# only state writes (widened 2026-07-22) -- root + a guessable /tmp
+	# path is a symlink-redirect surface. $MAINT_DIR is a directory we own
+	# and create; use the house PID_TAG idiom, never mktemp/$$-in-/tmp.
+	tmp_all="$MAINT_DIR/.log-scratch.$PID_TAG.tmp"
+	: > "$tmp_all" 2>/dev/null || journal_log "could not create log scratch file"
+	gen_count=0
+	# BUG-074: acknowledged lines leave the live log for
+	# health-events.archive, and logrotate rotates the archive. Read both
+	# families: the archive and its generations, and the live log's own
+	# rotated generations left from before that change.
+	for base in "$(basename "$EVENTS_ARCHIVE_FILE")" "$(basename "$LOG_FILE")"; do
+		nums="$(ls "$dir" 2>/dev/null | grep -E "^${base}\.[0-9]+(\.gz)?\$" \
+			| sed -E "s/^${base}\.([0-9]+)(\.gz)?\$/\1/" | sort -un | sort -rn)"
+		for gnum in $nums; do
+			f="$dir/${base}.${gnum}"
+			if [ -f "$f" ]; then
+				cat "$f" >> "$tmp_all"
+			elif [ -f "${f}.gz" ]; then
+				zcat "${f}.gz" 2>/dev/null >> "$tmp_all"
+			fi
+			gen_count=$((gen_count + 1))
+		done
+	done
+	[ -f "$EVENTS_ARCHIVE_FILE" ] && cat "$EVENTS_ARCHIVE_FILE" >> "$tmp_all"
+	[ -f "$LOG_FILE" ] && cat "$LOG_FILE" >> "$tmp_all"
+
+	ack_ts="$(cat "$EVENTS_ACK_FILE" 2>/dev/null || echo 0)"
+
+	# NOTE: ts must stay a TEXT integer-seconds value throughout. Coercing
+	# the raw "epoch.nanoseconds" field with `+0` hands it to awk's default
+	# numeric formatting, which renders large values in scientific notation
+	# (e.g. "1.7847e+09") -- silently unusable as `date -d @...` input.
+	# split() on "." keeps it exact.
+	# `sort -u` first: a line can sit in both the archive and the live log
+	# (an archive step interrupted between its two writes), and is shown once.
+	out="$(sort -u "$tmp_all" | awk -F'\t' -v src="$src" -v ack="$ack_ts" '
+		NF >= 4 {
+			if (src != "" && $3 != src) next
+			split($1, tsp, "."); ts = tsp[1]
+			sev = $2; s = $3; msg = $4
+			mark = ((ts + 0) > (ack + 0)) ? " [UNACKED]" : ""
+			sevlabel = (sev == 3 ? "CRIT" : (sev == 2 ? "WARN" : "INFO"))
+			print ts "\t" sevlabel "\t" s "\t" msg mark
+		}
+	' | sort -n -t'	' -k1,1)"
+
+	out="$(printf '%s\n' "$out" | awk -F'\t' 'NF>=4{
+		# human reset per record (BUG-019): getline on a failed date
+		# command leaves the PREVIOUS rows value in place, printing the
+		# wrong timestamp next to the wrong event on a malformed line.
+		human = ""
+		cmd="date -d @" $1 " \"+%Y-%m-%d %H:%M:%S\""
+		cmd | getline human
+		close(cmd)
+		if (human == "") human = "(bad-ts " $1 ")"
+		print human "\t" $2 "\t" $3 "\t" $4
+	}')"
+
+	rm -f "$tmp_all"
+
+	if [ -n "$n" ]; then
+		out="$(printf '%s\n' "$out" | tail -n "$n")"
+	fi
+
+	if [ -z "$(printf '%s' "$out" | tr -d '[:space:]')" ]; then
+		echo "no events found (searched live log, archive and $gen_count rotated generation(s))"
+		return 0
+	fi
+
+	if [ -t 1 ]; then
+		printf '%s\n' "$out" | "${PAGER:-less}"
+	else
+		printf '%s\n' "$out"
+	fi
+}
+
+# Acknowledge the panel's health-events annunciator: advance poll.lua's
+# private read-watermark so already-logged events stop counting as unread.
+# It DELETES NOTHING -- the log is untouched and `zpool events -c` is never
+# run, so every event stays reviewable through cmd_log above, which marks
+# the same watermark with [UNACKED] and is read-only by design. This is the
+# only command that moves it; that split is deliberate, not incidental.
+#
+# Renamed from the standalone `/usr/local/bin/clear-events` on 2026-08-08.
+# The three gates below are that script's, carried over unchanged in
+# behaviour; the clock guard is NEW and is the one deliberate addition.
+#
+# Deliberately takes NO lock. It mutates no nas-maint state -- the sole
+# write is a request flag in the PANEL's state dir, which poll.lua consumes
+# and removes. Taking RUN_LOCK_FILE would make the ack fail for the ~15 h a
+# long test holds it, which is exactly when events are most likely showing.
+cmd_ack() {
+	[ $# -eq 0 ] || { echo "nas-maint ack: takes no arguments" >&2; exit 2; }
+
+	# NEW vs clear-events. The flag is a wall-clock timestamp and poll.lua
+	# acks every event at-or-before it, so a forward-skewed clock would
+	# stamp a future instant and silently ack events that have not been
+	# logged yet -- the exact reach-forward the request-ts design exists to
+	# prevent. Same reasoning as the heartbeat's own clock withhold: a
+	# timestamp read from a bad clock is worse than no timestamp.
+	if ! clock_synced; then
+		echo "nas-maint ack: clock is not NTP-synchronized; refusing to stamp an ack" >&2
+		exit 1
+	fi
+
+	# poll.lua rewrites events-status every ~30 s, so missing or stale means
+	# the panel is not updating and there is no trustworthy zone to ack
+	# against.
+	if [ ! -r "$EVENTS_STATUS_FILE" ] || [ -n "$(find "$EVENTS_STATUS_FILE" -mmin +2 2>/dev/null)" ]; then
+		echo "nas-maint ack: panel status unavailable/stale (is nas-conky running?)" >&2
+		exit 1
+	fi
+
+	# Grey (-1) is an untrusted all-clear or an unreadable feed -- there is
+	# nothing safe to ack then. A COLOURED alarm (1/2/3) stays ackable even
+	# with a feeder down, since the logged events themselves are readable.
+	if [ "$(cat "$EVENTS_STATUS_FILE" 2>/dev/null)" = "-1" ]; then
+		echo "nas-maint ack: panel is TROUBLE/grey (a feeder is down). Resolve the feed first." >&2
+		exit 1
+	fi
+
+	# Stamp the REQUEST wall-clock ts and hand it over atomically
+	# (temp+rename), so poll.lua reads a whole ts and never a torn write,
+	# and acks ONLY up to this instant -- events appended later, including
+	# during an unreadable window while the flag waits, keep counting.
+	# PID_TAG rather than mktemp: the house temp-file rule, and it keeps
+	# concurrent invocations off a shared temp path.
+	ack_tmp="$EVENTS_CLEAR_FLAG.$PID_TAG.tmp"
+	if printf '%s\n' "$(date +%s.%N)" > "$ack_tmp" 2>/dev/null \
+		&& mv -f "$ack_tmp" "$EVENTS_CLEAR_FLAG" 2>/dev/null
+	then
+		echo "Ack requested; panel clears on its next poll (a few tens of seconds)."
+	else
+		rm -f "$ack_tmp" 2>/dev/null
+		echo "nas-maint ack: could not write $EVENTS_CLEAR_FLAG" >&2
+		exit 1
+	fi
+}
+
+# ---------------------------------------------------------------------
+# Drive replacement (`replace <bay>`) -- DRIVE_SWAP_ANALYSIS.md section 5.2.
+# Interactive, one bay at a time. STATELESS by design: every run re-reads
+# the pool and the bay's HBA port and carries on from the stage they show
+# (old drive present / bay empty / new disk in / resilver running), so an
+# interrupted swap is resumed by running the same command again. It never
+# wipes a disk, never passes -f to zpool, and touches the pool only after
+# the operator has typed the outgoing drive's serial.
+#
+# Holds the whole-run lock for the duration, so the 03:00 window declines
+# (and still beats) instead of starting self-tests mid-swap. nas-backup
+# try-locks the same file, so a swap spanning 03:30 defers that night's
+# backup; it retries the next night inside its tolerance.
+# ---------------------------------------------------------------------
+
+BYPATH_DIR="${NAS_BYPATH_DIR:-/dev/disk/by-path}"
+BYID_DIR="${NAS_BYID_DIR:-/dev/disk/by-id}"
+# The bay table lives in ONE place, poll.lua's BAYS map (slot hddN -> HBA
+# port), and is read from there rather than copied. A copy here could
+# drift; the panel and this command must agree on which bay is which.
+BAY_TABLE="${NAS_BAY_TABLE:-/opt/nas-conky/poll.lua}"
+REPLACE_WAIT_S="${NAS_REPLACE_WAIT:-900}"   # per physical step: pull, then insert
+REPLACE_POLL_S="${NAS_REPLACE_POLL:-2}"
+
+# $1 = bay number. Prints the bay's by-path port name; empty if the table
+# has no single well-formed entry for it.
+bay_port() {
+	bp_out="$(sed -n "s/^[[:space:]]*hdd$1 = '\(pci-[^']*\)',.*/\1/p" "$BAY_TABLE" 2>/dev/null)"
+	[ "$(printf '%s\n' "$bp_out" | grep -c .)" -eq 1 ] && printf '%s\n' "$bp_out"
+}
+
+# $1 = port name. Prints what the port's link resolves to (/dev/sdX); empty
+# when the bay is empty.
+port_target() {
+	[ -e "$BYPATH_DIR/$1" ] && readlink -f "$BYPATH_DIR/$1"
+}
+
+# $1 = resolved device. Prints its ata- by-id name (model_serial).
+target_byid() {
+	for tb_f in "$BYID_DIR"/ata-*; do
+		case "$tb_f" in *-part*) continue ;; esac
+		[ -e "$tb_f" ] || continue
+		if [ "$(readlink -f "$tb_f")" = "$1" ]; then
+			printf '%s\n' "${tb_f##*/}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# The HBA's own bay number for a device (0-based), empty if it reports none.
+# A second, independent witness to the bay table: mpt2sas derives it from
+# the controller, not from anything on this box.
+hba_bay_of() {
+	cat "/sys/block/${1##*/}/device/../../sas_device/"*/bay_identifier 2>/dev/null | head -n 1
+}
+
+disk_size() {
+	if [ -b "$1" ]; then
+		blockdev --getsize64 "$1" 2>/dev/null
+	else
+		# Fixture runs use plain files as vdevs; a real swap is always a block device.
+		stat -L -c %s "$1" 2>/dev/null
+	fi
+}
+
+# Pool leaf devices, one per line: guid TAB by-id-name TAB state TAB r TAB w
+# TAB c. Pairs `zpool status -P` with `zpool status -g` line by line (same
+# tree, same order). A member that was missing at import shows only a guid
+# in -P, followed by "was /dev/disk/by-id/...": the name comes from the
+# "was" path then. Returns 2 when the pool cannot be read.
+pool_members() {
+	pm_p="$($TIMEOUT_BIN 30 "$ZPOOL" status -P "$POOL" 2>/dev/null)"
+	pm_g="$($TIMEOUT_BIN 30 "$ZPOOL" status -g "$POOL" 2>/dev/null)"
+	[ -n "$pm_p" ] && [ -n "$pm_g" ] || return 2
+	printf '%s\n@@SPLIT@@\n%s\n' "$pm_p" "$pm_g" | awk '
+		/^@@SPLIT@@$/ { part = 2; inside = 0; n = 0; next }
+		/^config:/    { inside = 1; next }
+		/^errors:/    { inside = 0; next }
+		inside && NF >= 5 && $1 != "NAME" {
+			n++
+			if (part == 2) { g[n] = $1; next }
+			line[n] = $0; name[n] = $1; st[n] = $2; r[n] = $3; w[n] = $4; c[n] = $5
+		}
+		END {
+			for (i = 1; i <= n; i++) {
+				id = ""
+				if (name[i] ~ /^\//) id = name[i]
+				else if (name[i] ~ /^[0-9]+$/ && match(line[i], /was \/[^ ]+/))
+					id = substr(line[i], RSTART + 4, RLENGTH - 4)
+				if (id == "") continue
+				sub(/^.*\//, "", id); sub(/-part[0-9]+$/, "", id)
+				printf "%s\t%s\t%s\t%s\t%s\t%s\n", g[i], id, st[i], r[i], w[i], c[i]
+			}
+		}'
+}
+
+rp_refuse() { echo "nas-maint replace: $1" >&2; exit 1; }
+
+# $1 = prompt, $2 = the exact (case-insensitive) answer that proceeds.
+rp_confirm() {
+	printf '%s' "$1"
+	read -r rp_ans || rp_ans=""
+	[ "$(printf '%s' "$rp_ans" | tr '[:lower:]' '[:upper:]')" = "$(printf '%s' "$2" | tr '[:lower:]' '[:upper:]')" ]
+}
+
+# $1 = "gone" or "present". Waits for the bay's port to reach that state.
+rp_wait_port() {
+	rw_end=$(( $(now_epoch) + REPLACE_WAIT_S ))
+	while :; do
+		rw_t="$(port_target "$rp_port")"
+		if [ "$1" = gone ] && [ -z "$rw_t" ]; then return 0; fi
+		if [ "$1" = present ] && [ -n "$rw_t" ] && target_byid "$rw_t" >/dev/null; then return 0; fi
+		[ "$(now_epoch)" -ge "$rw_end" ] && return 1
+		sleep "$REPLACE_POLL_S"
+	done
+}
+
+rp_book_long() {
+	if queue_task long; then
+		echo "Long self-test booked for all drives: it runs at the first 03:00 window after the resilver finishes."
+	else
+		echo "nas-maint replace: could not book the long test (state write failed) -- run 'nas-maint run long' after the resilver" >&2
+	fi
+}
+
+cmd_replace() {
+	rp_force=0; rp_bay=""
+	for a in "$@"; do
+		case "$a" in
+			--force) rp_force=1 ;;
+			[1-8])
+				if [ -n "$rp_bay" ]; then echo "nas-maint replace: one bay at a time" >&2; exit 2; fi
+				rp_bay="$a" ;;
+			*) echo "nas-maint replace: unknown argument '$a' (expected a bay number 1-8, and optionally --force)" >&2; exit 2 ;;
+		esac
+	done
+	if [ -z "$rp_bay" ]; then echo "nas-maint replace: give the bay number, 1-8, as labelled on the case" >&2; exit 2; fi
+	# Interactive only: every destructive step waits on a typed answer.
+	# NAS_REPLACE_STDIN_OK lets the fixture harness feed answers on a pipe.
+	if [ ! -t 0 ] && [ "${NAS_REPLACE_STDIN_OK:-}" != 1 ]; then
+		echo "nas-maint replace: interactive only -- run it from a terminal" >&2; exit 2
+	fi
+	[ "$(id -u)" -eq 0 ] || { echo "nas-maint replace: must run as root" >&2; exit 2; }
+	clock_synced || rp_refuse "clock is not NTP-synchronized; refusing to record state"
+	acquire_run_lock || rp_refuse "the maintenance lock is held -- a maintenance window or a backup is running. Let it finish (or 'nas-maint suspend <task>' a running window), then retry."
+	trap 'echo; echo "interrupted -- nothing is lost. Run: nas-maint replace $rp_bay   to continue from where the pool is now." >&2; exit 130' INT TERM HUP
+
+	# --- Identify the bay, its port, and what is in it now.
+	rp_port="$(bay_port "$rp_bay")"
+	[ -n "$rp_port" ] || rp_refuse "no single entry for hdd$rp_bay in the bay table ($BAY_TABLE)"
+	rp_members="$(pool_members)"
+	[ -n "$rp_members" ] || rp_refuse "could not read the pool's member list (zpool status failed or timed out); nothing changed"
+	rp_dev="$(port_target "$rp_port")"
+	rp_cur_id=""
+	[ -n "$rp_dev" ] && rp_cur_id="$(target_byid "$rp_dev")"
+	if [ -n "$rp_dev" ] && [ -z "$rp_cur_id" ]; then
+		rp_refuse "bay $rp_bay holds $rp_dev but it has no ata- name yet; wait a few seconds and retry"
+	fi
+	if [ -n "$rp_dev" ]; then
+		rp_hba="$(hba_bay_of "$rp_dev")"
+		if [ -n "$rp_hba" ] && [ "$rp_hba" -ne "$((rp_bay - 1))" ]; then
+			rp_refuse "the bay table says bay $rp_bay is $rp_port, but the HBA reports that drive as bay $((rp_hba + 1)). Cabling may have moved; check before swapping anything."
+		fi
+	fi
+	rp_cur_line="$(printf '%s\n' "$rp_members" | awk -F'\t' -v id="$rp_cur_id" 'id != "" && $2 == id')"
+
+	# --- Resilver already running onto this bay: only the booking is left.
+	resilver_check; rp_rs=$?
+	[ "$rp_rs" -eq 2 ] && rp_refuse "pool status unavailable -- cannot rule out a resilver; nothing changed"
+	if [ "$rp_rs" -eq 0 ]; then
+		# zpool marks the device being written "(resilvering)"; any other
+		# member in this bay means the resilver belongs to a different bay.
+		if [ -n "$rp_cur_line" ] && zpool_status_text | grep -F "$rp_cur_id" | grep -q '(resilvering)'; then
+			echo "Bay $rp_bay: a resilver is already running onto ${rp_cur_id##*_}. Nothing to do but wait for it."
+			rp_book_long
+			echo "Watch it with: zpool status $POOL"
+			exit 0
+		fi
+		rp_refuse "a resilver is in progress for another drive; finish it before swapping bay $rp_bay"
+	fi
+
+	# --- Which pool member is being replaced. Present in the bay: that one.
+	# Bay empty or holding a non-member: the single member that is neither
+	# ONLINE nor visible anywhere -- if that is not exactly one, refuse.
+	if [ -n "$rp_cur_line" ]; then
+		rp_old_line="$rp_cur_line"
+	else
+		rp_old_line="$(printf '%s\n' "$rp_members" | while IFS='	' read -r g id st r w c; do
+			[ "$st" = ONLINE ] && continue
+			[ -e "$BYID_DIR/$id" ] && continue
+			printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$g" "$id" "$st" "$r" "$w" "$c"
+		done)"
+		case "$(printf '%s\n' "$rp_old_line" | grep -c .)" in
+			1) ;;
+			0) rp_refuse "bay $rp_bay is $([ -n "$rp_dev" ] && echo "holding ${rp_cur_id}, which is not a pool member," || echo empty) but no pool member is missing. Nothing to replace." ;;
+			*) rp_refuse "more than one pool member is missing; this needs a person, not a script. See 'zpool status $POOL'." ;;
+		esac
+	fi
+	rp_old_guid="$(printf '%s' "$rp_old_line" | cut -f1)"
+	rp_old_id="$(printf '%s' "$rp_old_line" | cut -f2)"
+	rp_old_state="$(printf '%s' "$rp_old_line" | cut -f3)"
+	rp_old_serial="${rp_old_id##*_}"
+
+	# --- Safety gates: every OTHER member healthy, no data errors, no scan.
+	rp_bad="$(printf '%s\n' "$rp_members" | awk -F'\t' -v g="$rp_old_guid" \
+		'$1 != g && ($3 != "ONLINE" || $4 != "0" || $5 != "0" || $6 != "0") { print "  " $2 "  " $3 "  read " $4 " write " $5 " cksum " $6 }')"
+	if [ -n "$rp_bad" ]; then
+		printf 'nas-maint replace: another pool member is not healthy:\n%s\nraidz2 survives two missing drives at most. Refusing; no override for this.\n' "$rp_bad" >&2
+		exit 1
+	fi
+	if ! zpool_status_text | grep -q '^errors: No known data errors'; then
+		rp_refuse "the pool reports data errors (zpool status $POOL); resolve those first. No override for this."
+	fi
+	scan_check; rp_sc=$?
+	if [ "$rp_sc" -eq 0 ] && [ "$rp_force" -ne 1 ]; then
+		rp_refuse "a scrub is running. Let it finish, or 'zpool scrub -p $POOL' to pause it, or rerun with --force to swap during it."
+	fi
+	rp_st=""
+	for rp_m in $(printf '%s\n' "$rp_members" | awk -F'\t' -v g="$rp_old_guid" '$1 != g { print $2 }'); do
+		if $SMARTCTL -n standby -c "$BYID_DIR/$rp_m" 2>/dev/null | grep -qi 'self-test routine in progress'; then
+			rp_st="$rp_st ${rp_m##*_}"
+		fi
+	done
+	[ -z "$rp_st" ] || rp_refuse "a SMART self-test is running on:$rp_st. Wait for it, or abort it with 'smartctl -X /dev/disk/by-id/<drive>'."
+
+	# Required capacity: the outgoing disk if it is still here, otherwise the
+	# smallest remaining member (all members are one size on this pool).
+	rp_req=""
+	if [ -n "$rp_cur_line" ]; then
+		rp_req="$(disk_size "$BYID_DIR/$rp_old_id")"
+	else
+		for rp_m in $(printf '%s\n' "$rp_members" | awk -F'\t' -v g="$rp_old_guid" '$1 != g { print $2 }'); do
+			rp_sz="$(disk_size "$BYID_DIR/$rp_m")"
+			[ -n "$rp_sz" ] || continue
+			if [ -z "$rp_req" ] || [ "$rp_sz" -lt "$rp_req" ]; then rp_req="$rp_sz"; fi
+		done
+	fi
+	[ -n "$rp_req" ] || rp_refuse "could not determine the required disk size"
+
+	echo "Bay $rp_bay  ($rp_port)"
+	echo "  outgoing drive : $rp_old_id"
+	echo "  ZFS state      : $rp_old_state"
+	if [ -n "$rp_cur_line" ]; then
+		echo "  SMART          : $($SMARTCTL -n standby -H "$BYID_DIR/$rp_old_id" 2>/dev/null | grep -iE 'overall-health|SMART Health Status' | sed 's/^.*: *//')"
+	else
+		echo "  physically     : not in the bay"
+	fi
+	echo "  disk needed    : at least $rp_req bytes"
+	echo
+
+	# --- Stage 1: old drive still in the bay -> confirm, offline, pull.
+	if [ -n "$rp_cur_line" ]; then
+		rp_confirm "Type the serial of the drive you are replacing ($rp_old_serial) to continue: " "$rp_old_serial" \
+			|| rp_refuse "serial did not match; nothing changed"
+		case "$rp_old_state" in
+			OFFLINE|FAULTED|UNAVAIL|REMOVED) echo "$rp_old_serial is already $rp_old_state in the pool; no offline needed." ;;
+			*)
+				if ! $ZPOOL offline "$POOL" "$rp_old_guid"; then
+					rp_refuse "zpool offline failed (message above); nothing else changed"
+				fi
+				journal_log "replace: bay $rp_bay $rp_old_id taken offline"
+				echo "$rp_old_serial is now OFFLINE. The pool is DEGRADED but fully usable." ;;
+		esac
+		echo
+		echo ">>> Pull the drive from bay $rp_bay now (serial $rp_old_serial)."
+		rp_wait_port gone || rp_refuse "bay $rp_bay still holds a drive after $((REPLACE_WAIT_S / 60)) min. The old drive stays OFFLINE; run 'nas-maint replace $rp_bay' again to continue, or 'zpool online $POOL $rp_old_id' to keep it."
+		echo "Bay $rp_bay is empty."
+		rp_dev=""
+	fi
+
+	# --- Stage 2: bay empty -> wait for the new disk.
+	if [ -z "$rp_dev" ]; then
+		echo
+		echo ">>> Insert the replacement drive into bay $rp_bay."
+		rp_wait_port present || rp_refuse "no drive appeared in bay $rp_bay after $((REPLACE_WAIT_S / 60)) min. Nothing else changed; run 'nas-maint replace $rp_bay' again when ready."
+		rp_dev="$(port_target "$rp_port")"
+		rp_cur_id="$(target_byid "$rp_dev")"
+	fi
+	rp_new_id="$rp_cur_id"
+	rp_new_serial="${rp_new_id##*_}"
+	if [ "$rp_new_id" = "$rp_old_id" ]; then
+		rp_refuse "that is the drive you just removed ($rp_old_serial); it is still OFFLINE in the pool. To keep it: zpool online $POOL $rp_old_id. To replace it: pull it and run 'nas-maint replace $rp_bay' again."
+	fi
+	if printf '%s\n' "$rp_members" | awk -F'\t' -v id="$rp_new_id" '$2 == id { f = 1 } END { exit !f }'; then
+		rp_refuse "$rp_new_id is already a member of $POOL; it cannot be the replacement"
+	fi
+	rp_new="$BYID_DIR/$rp_new_id"
+	echo "Bay $rp_bay now holds $rp_new_id. Checking it."
+
+	# --- Stage 3: vet the new disk. Every refusal leaves the pool untouched.
+	rp_sz="$(disk_size "$rp_new")"
+	case "$rp_sz" in ''|*[!0-9]*) rp_refuse "could not read the size of $rp_new_id" ;; esac
+	if [ "$rp_sz" -lt "$rp_req" ]; then
+		rp_refuse "$rp_new_id is $rp_sz bytes, smaller than the $rp_req bytes needed. Use an equal or larger disk."
+	fi
+	if [ -b "$rp_new" ] && [ "$(lsblk -nr -o NAME "$rp_new" 2>/dev/null | grep -c .)" -gt 1 ]; then
+		rp_refuse "$rp_new_id has partitions. It may hold someone's data -- check it, and wipe it yourself only if you are sure (wipefs -a $rp_new). Then run this again."
+	fi
+	rp_sig="$(wipefs -n "$rp_new" 2>/dev/null)"
+	if [ -n "$rp_sig" ]; then
+		printf '%s\n' "$rp_sig"
+		rp_refuse "$rp_new_id carries old signatures (listed above). It may hold someone's data -- check it, and wipe it yourself only if you are sure (wipefs -a $rp_new). Then run this again."
+	fi
+	rp_smart="$($SMARTCTL -n standby -H -A "$rp_new" 2>/dev/null)"
+	if ! printf '%s\n' "$rp_smart" | grep -qiE 'overall-health.*PASSED|SMART Health Status: *OK'; then
+		printf '%s\n' "$rp_smart" | grep -iE 'overall-health|Health Status' >&2
+		rp_refuse "$rp_new_id did not report a passing SMART health verdict"
+	fi
+	echo "  size           : $rp_sz bytes (ok)"
+	echo "  signatures     : none"
+	echo "  SMART          : PASSED"
+	printf '%s\n' "$rp_smart" | awk '$1 ~ /^(5|9|187|197|198)$/ { printf "  %-26s raw %s\n", $2, $10 }'
+	echo
+	rp_confirm "Type yes to replace $rp_old_serial with $rp_new_serial in $POOL: " "yes" \
+		|| rp_refuse "not confirmed. Nothing changed; the old drive stays as it is in the pool. Run this again to continue."
+
+	# --- Stage 4: replace, then book the long test.
+	log_event 1 "drive replace started: bay $rp_bay, $rp_old_id -> $rp_new_id"
+	if ! $ZPOOL replace "$POOL" "$rp_old_guid" "$rp_new"; then
+		rp_refuse "zpool replace failed (message above). Do not add -f without understanding why. Nothing else changed."
+	fi
+	journal_log "replace: bay $rp_bay $rp_old_id -> $rp_new_id, resilver started"
+	echo
+	echo "Resilver started."
+	zpool_status_text | grep -E '^ *(scan|state):' || true
+	rp_book_long
+	echo
+	echo "Next:"
+	printf '  %-22s # %s\n' "zpool status $POOL" "watch until state: ONLINE" \
+		"nas-maint log" "then read the swap's events" \
+		"nas-maint ack" "and mark them seen"
+	echo "The panel picks the new drive up in bay $rp_bay by itself; 'Last DskChk' shows NEW until the long test completes."
+}
+
+# ---------------------------------------------------------------------
+# Dispatch
+# ---------------------------------------------------------------------
+
+cmd="${1:-}"
+case "$cmd" in
+	suspend) shift; cmd_suspend "$@" ;;
+	skip)    shift; cmd_skip "$@" ;;
+	run)     shift; cmd_run "$@" ;;
+	status)  shift; cmd_status "$@" ;;
+	log)     shift; cmd_log "$@" ;;
+	ack)     shift; cmd_ack "$@" ;;
+	replace) shift; cmd_replace "$@" ;;
+	# The nightly candidate window, invoked by nas-maint.service's
+	# ExecStart. Given an explicit verb 2026-08-08: it used to be the
+	# NO-ARGUMENT form, so the same bare keystroke did nothing on most
+	# nights and started up to ~15 h of self-tests on the nights an anchor
+	# was owed -- unpredictable to whoever typed it. This line and that
+	# ExecStart are a matched pair; neither changes alone.
+	scheduled-run) shift; service_main ;;
+	# Exit 2, not 0, deliberately. The bare form's only caller was that
+	# ExecStart line, so if this script is ever deployed without the
+	# matching unit, a bare invocation that printed usage and exited 0
+	# would report SUCCESS to systemd and maintenance would silently stop
+	# happening -- with the panel's own counters as the only witness. A
+	# nonzero exit turns that mismatch into a failed unit on the first
+	# window instead.
+	"") echo "nas-maint: no command given" >&2; usage >&2; exit 2 ;;
+	help|-h|--help) usage; exit 0 ;;
+	*) echo "nas-maint: unknown command '$cmd'" >&2; usage >&2; exit 2 ;;
+esac

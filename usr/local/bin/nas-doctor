@@ -1,0 +1,981 @@
+#!/bin/sh
+#
+# nas-doctor -- box-wide LIVE-state checklist for the status-panel / vault stack.
+#
+# Spec: /opt/nas-conky/plan-archive/DOCTOR_PLAN.md  (iteration 6)
+#
+# INERT BY CONTRACT (spec I2). This tool perturbs nothing:
+#   - takes NO lock (a long self-test holds the maint run lock for ~15h, which
+#     is exactly when an operator needs to run this)
+#   - writes no state, no heartbeat, no health event
+#   - is never registered in EXPECTED_FEEDERS (a non-beating registrant would
+#     grey the whole panel)
+#   - wakes no drive: zpool/zfs reads are ARC-served; zdb is BANNED (bypasses
+#     ARC, wakes the array); smartctl is never invoked, only located on PATH.
+# Any future edit that writes, locks, or shells out to zdb/smartctl breaks the
+# contract that makes this safe to run mid-maintenance.
+#
+# Scope of the claim (spec 1.1): this proves the files are there and the
+# services are in the right state. It does NOT prove the system works, and in
+# particular it cannot see the panel. Only looking at the panel settles that.
+
+set -u
+
+POLL_LUA=/opt/nas-conky/poll.lua
+STATE_DIR=/var/lib/nas-conky
+MODPROBE_ZFS=/etc/modprobe.d/zfs.conf
+ARC_SYSFS=/sys/module/zfs/parameters/zfs_arc_max
+ARC_EXPECT=10737418240
+FBDEV_NAME=beadadrmfb
+DKMS_MODULE=beadadrm
+
+QUIET=0
+
+# ---------------------------------------------------------------------------
+# MANIFEST -- the declared live state of this box.
+#
+# Format:  <group> <kind> <target> <expect> [phase]
+#   phase: live (default) | pending  -- pending items are asserted ABSENT and
+#   are the control group for a detector stuck on "present" (spec 3.2).
+#
+# ADDING A COMPONENT TO THIS STACK OBLIGES A LINE HERE. The manifest is a
+# second source of truth and it rots (spec I7); an undeclared component leaves
+# this tool reporting all-green forever.
+#
+# expect keywords:
+#   running        unit is-active=active AND is-enabled=enabled
+#   triggered      idle-by-design unit; ActiveState anything but failed.
+#                  VALID ONLY where TriggeredBy is non-empty -- an empty one is
+#                  a manifest error, not a unit fault (spec 5.1.1)
+#   timer          active + enabled + next elapse in the future
+#   masked         is-enabled=masked
+#   execstart:S    unit ExecStart contains S (matched-pair check, spec 3.1)
+#   exec           regular file, executable
+#   file           regular file, NON-EMPTY
+#   exists         present; may legitimately be empty (see health-events.log)
+#   dir:MODE       directory with exactly MODE
+#   hb:@NAME=UNIT  heartbeat: bare-epoch content, max age from EXPECTED_FEEDERS;
+#                  UNIT is the service that writes it (explains a stale beat)
+#   freshts:N      content "ts=<epoch>" within N seconds
+#   fresh:N        mtime within N seconds
+#   luac           file present AND passes luac5.1 -p
+#   dep            resolvable on PATH
+#   pool           zpool imported
+#   dataset        zfs dataset exists
+#   quota:V        dataset exists and quota=V
+#   prop:P=V       dataset property P equals V
+# ---------------------------------------------------------------------------
+MANIFEST='
+# --- J: ZFS substrate (presence, NOT health -- health has an owner) ---------
+J zfs  vault                          pool
+J zfs  vault                          prop:compression=zstd-3
+J zfs  vault/games                    dataset
+J zfs  vault/public                   dataset
+J zfs  vault/users                    dataset
+# Per-user datasets are site data: they come from the site manifest below.
+J zfs  vault/os-backups               dataset
+J zfs  vault/os-backups/os-root       quota:235G
+J zfs  vault/os-backups/baseline      quota:10G
+J zfs  vault/home-virt                quota:2T
+J zfs  vault/git                      quota:500G
+
+# --- F: dependencies -------------------------------------------------------
+F dep  zpool                          dep
+F dep  zfs                            dep
+F dep  smartctl                       dep
+F dep  timedatectl                    dep
+F dep  flock                          dep
+F dep  conky                          dep
+F dep  Xvfb                           dep
+F dep  luac5.1                        dep
+F dep  sanoid                         dep
+
+# --- A: executables --------------------------------------------------------
+# NAMING TRAP: scripts and units do not share names. nas-feed-zpool is run
+# by nas-events-zpool.service. Never infer one from the other.
+A path /usr/local/bin/nas-maint            exec
+A path /usr/local/bin/nas-maint-finalize   exec
+A path /usr/local/bin/nas-feed-zpool       exec
+A path /usr/local/bin/nas-feed-smart       exec
+A path /usr/local/bin/nas-fanctl           exec
+A path /usr/local/bin/nas-fbcopy           exec
+A path /usr/local/bin/nas-backup           exec
+A path /usr/local/bin/nas-doctor           exec
+
+# --- B: units --------------------------------------------------------------
+# xvfb FIRST: conky and fbcopy carry Requires=nas-xvfb.service, so one dead
+# Xvfb stops all three. Order matters -- the cascade flag is set here.
+B unit nas-xvfb.service             running
+B unit nas-fbcopy.service           running
+B unit nas-conky.service            running
+B unit nas-fanctl.service           running
+# Other always-on services a particular box depends on (its git host, its
+# VPN) are site data: declare them in the site manifest, same row format.
+B unit nas-maint.timer              timer
+B unit nas-events-zpool.timer       timer
+B unit nas-events-smart.timer       timer
+B unit nas-backup.timer             timer
+B unit nas-events-zpool.service     triggered
+B unit nas-events-smart.service     triggered
+B unit nas-maint.service            triggered
+B unit nas-backup.service           triggered
+B unit nas-maint.service            execstart:scheduled-run
+B unit nas-backup.service           execstart:scheduled-run
+B unit sanoid.timer                   masked
+
+# --- C: live config --------------------------------------------------------
+# /opt/nas-conky/poll.lua and nas-panel.conf ARE the live files -- editing
+# them changes the running panel. A staging copy elsewhere is out of scope.
+C path /opt/nas-conky/nas-panel.conf       file
+C path /opt/nas-conky/poll.lua             luac
+C path /etc/tmpfiles.d/nas-conky.conf      file
+C path /etc/sanoid/sanoid.conf               file
+
+# --- D: state tree ---------------------------------------------------------
+# Directories FIRST: a missing /var/lib/nas-conky fans out to every state
+# file and every heartbeat (spec I8).
+D path /var/lib/nas-conky                  dir:755
+D path /var/lib/nas-conky/heartbeats       dir:755
+D path /var/lib/nas-conky/active           dir:755
+D path /var/lib/nas-maint                  dir:755
+D path /var/lib/nas-maint/state            file
+D path /var/lib/nas-conky/events-status    file
+D path /var/lib/nas-conky/feed-zpool.state file
+D path /var/lib/nas-conky/feed-smart.state file
+D path /var/lib/nas-conky/pool-state       file
+D path /var/lib/nas-conky/hddtemps         file
+D path /var/lib/nas-conky/maint-next       file
+D path /var/lib/nas-conky/maint-scrub      file
+D path /var/lib/nas-conky/maint-dskchk     file
+D path /var/lib/nas-conky/feed-smart.drivecount file
+# health-events.log is legitimately EMPTY whenever every event is acknowledged
+# and the nightly archive step has moved it out (BUG-074), so presence only --
+# never non-empty.
+D path /var/lib/nas-conky/health-events.log exists
+# Promoted 2026-08-09: systemd StateDirectory created it on the first run of
+# the service. Caught by the pending control group, not by a human.
+# NOTE: this whole block is a single-quoted string -- an apostrophe anywhere
+# inside it terminates the string and turns manifest lines into shell code.
+# That exact mistake was made and caught here on 2026-08-09; sh -n does NOT
+# catch it, because the wreckage is still syntactically valid shell.
+D path /var/lib/nas-backup                 dir:755
+# Promoted 2026-11-10: nas-backup publishes it (the Last Bckup counter).
+# Caught by the pending control group, as designed.
+D path /var/lib/nas-conky/backup-last      file
+# Pending forever, by design: the control group must never be empty, and
+# this command was DELETED 2026-08-08 when it became nas-maint ack (no
+# alias, no stub). Asserting it absent keeps the self-test running and also
+# catches the old command coming back.
+D path /usr/local/bin/clear-events           exec               pending
+
+# --- E: freshness ----------------------------------------------------------
+# Thresholds are NOT hardcoded: hb:@ reads EXPECTED_FEEDERS out of poll.lua so
+# the doctor answers with the PANEL OWN definition of stale. events-status uses
+# cmd_ack own 2-minute gate; pool-state uses the zpool feeder cadence.
+# Each heartbeat names the service that writes it, after the = sign. Only a
+# STALE beat uses it, to print that service last journal line and its next
+# timer run; group E checks every named service is also declared in group B.
+E path /var/lib/nas-conky/heartbeats/zpool hb:@zpool=nas-events-zpool.service
+E path /var/lib/nas-conky/heartbeats/smart hb:@smart=nas-events-smart.service
+E path /var/lib/nas-conky/heartbeats/maint hb:@maint=nas-maint.service
+E path /var/lib/nas-conky/events-status    fresh:120
+E path /var/lib/nas-conky/pool-state       freshts:180
+'
+
+# Site rows. The site directory (NAS_SITE, untracked; site.example/ in the
+# repo shows the shape) holds this box's own values. Each of its files gets
+# a FAIL row when missing or empty, and the site manifest's rows (per-user
+# datasets and other rows naming a site value, same format as above) are
+# read after the built-in rows. The path must not contain spaces: rows are
+# split on whitespace.
+NAS_SITE=${NAS_SITE:-/etc/nas-stack/site}
+MANIFEST="$MANIFEST
+C path $NAS_SITE/conn-whitelist.conf  file
+C path $NAS_SITE/nvme-disks           file
+C path $NAS_SITE/admin-user           file
+C path $NAS_SITE/doctor-manifest      file
+C path $NAS_SITE/values               file"
+if [ -r "$NAS_SITE/doctor-manifest" ]; then
+	MANIFEST="$MANIFEST
+$(cat "$NAS_SITE/doctor-manifest")"
+fi
+
+# ---------------------------------------------------------------------------
+# counters + output
+# ---------------------------------------------------------------------------
+n_ok=0; n_fail=0; n_priv=0; n_err=0; n_cons=0
+GROUP_TITLE=""; GROUP_BUF=""
+
+usage() {
+	cat <<'EOF'
+Usage: nas-doctor [--quiet] [--help]
+
+Checks the LIVE status-panel / vault stack against a declared manifest and
+prints a checklist. Read-only: takes no lock, writes nothing, wakes no drive.
+
+  --quiet   print only FAIL and UNKNOWN lines
+  --help    this text
+
+Exit: 0 all OK (or only privilege-skipped)   1 a FAIL
+      2 usage                                3 an UNKNOWN(error), no FAIL
+EOF
+}
+
+gstart() { GROUP_TITLE=$1; GROUP_BUF=""; }
+
+gend() {
+	if [ -n "$GROUP_BUF" ]; then
+		printf '%s\n%s\n' "$GROUP_TITLE" "$GROUP_BUF"
+	fi
+}
+
+# emit <STATUS> <name> <detail>
+#   STATUS: OK | FAIL | PRIV | ERR | CONS
+#   CONS = a consequence of an already-reported upstream fault. It prints so an
+#   independently-broken dependant is still visible, but does NOT inflate the
+#   FAIL count -- otherwise one dead Xvfb reads as three faults (spec I8).
+emit() {
+	_st=$1; _name=$2; _detail=$3
+	_show=1
+	case $_st in
+	OK)   n_ok=$((n_ok + 1));   [ "$QUIET" -eq 1 ] && _show=0 ;;
+	FAIL) n_fail=$((n_fail + 1)) ;;
+	PRIV) n_priv=$((n_priv + 1)); _st=UNKNOWN ;;
+	ERR)  n_err=$((n_err + 1));   _st=UNKNOWN ;;
+	CONS) n_cons=$((n_cons + 1)); _st=FAIL; _detail="$_detail [consequence]" ;;
+	esac
+	[ "$_show" -eq 0 ] && return 0
+	GROUP_BUF="${GROUP_BUF}$(printf '  %-8s %-42s %s' "$_st" "$_name" "$_detail")
+"
+}
+
+# A path that does not exist is a FAIL -- unless we are unprivileged and cannot
+# even search its parent, in which case absence is unproven and I1 forbids a
+# verdict. Distinguishing these is what keeps "not root" from reading as broken.
+absent_is_unknown() {
+	[ "$(id -u)" -ne 0 ] || return 1
+	_par=$(dirname "$1")
+	[ -x "$_par" ] && return 1
+	return 0
+}
+
+# note <detail> -- an explanation line under the line just emitted. Counted
+# in nothing and shown in --quiet too: it only ever follows a FAIL, and the
+# explanation is the reason to read the FAIL at all.
+note() {
+	GROUP_BUF="${GROUP_BUF}$(printf '  %-8s %-42s %s' "" "" "$1")
+"
+}
+
+# hb:@NAME=UNIT -- the feeder name keys EXPECTED_FEEDERS; UNIT is the service
+# that writes the heartbeat, used only to explain a stale one. Either half may
+# be read from a bare hb:@NAME; check_feeder_symmetry reports a missing UNIT.
+hb_feeder() { _s=${1#hb:@}; printf '%s' "${_s%%=*}"; }
+hb_unit() {
+	_s=${1#hb:@}
+	case $_s in *=*) printf '%s' "${_s#*=}" ;; esac
+}
+
+# stale_hints <last-beat-epoch> <unit> -- why a heartbeat is stale and when it
+# should next move: the last beat as a date, the next run of every timer that
+# triggers the unit, and the unit's last journal line. _SYSTEMD_UNIT= matches
+# only lines from processes inside the unit (the script's own words), never the
+# systemd start/stop lines about it, and reads across boots. Reads only.
+stale_hints() {
+	note "last beat: $(date -d "@$1" '+%a %Y-%m-%d %H:%M:%S %Z' 2>/dev/null)"
+	if [ -z "$2" ]; then
+		note "no service linked in the manifest -- cannot say more"
+		return
+	fi
+	_tbs=$(uprop "$2" TriggeredBy)
+	if [ -z "$_tbs" ]; then
+		note "next run: no timer triggers $2"
+	else
+		for _tm in $_tbs; do
+			_ne=$(uprop "$_tm" NextElapseUSecRealtime)
+			case $_ne in ''|n/a) _ne="not scheduled" ;; esac
+			note "next run: $_ne ($_tm)"
+		done
+	fi
+	_jl=$(timeout 10 journalctl "_SYSTEMD_UNIT=$2" -n 1 -q --no-pager -o short 2>/dev/null \
+		| sed 's/^\([A-Z][a-z][a-z] [ 0-9][0-9] [0-9:]*\) [^ ]* /\1 /' | cut -c1-160)
+	if [ -n "$_jl" ]; then
+		note "last message: $_jl"
+	else
+		note "last message: none visible for $2 (no lines, or journal unreadable)"
+	fi
+}
+
+# The clock every age in the freshness group is measured against, and the
+# condition maint, backup and both feeders refuse to write without (BUG-031,
+# BUG-072). An unsynced clock explains a grey panel before any heartbeat does.
+check_clock() {
+	_sync=$(timeout 10 timedatectl show -p NTPSynchronized --value 2>/dev/null)
+	case $_sync in
+	yes) emit OK "clock" "NTP-synchronized" ;;
+	no)  emit FAIL "clock" "NOT NTP-synchronized -- ages below use it; maint, backup and feeders decline to write" ;;
+	*)   emit ERR "clock" "timedatectl unreadable" ;;
+	esac
+}
+
+# ---------------------------------------------------------------------------
+# EXPECTED_FEEDERS -- parsed from poll.lua at runtime, never hardcoded.
+# The doctor must answer with the panel's own staleness numbers or it can
+# report "all feeders fresh" while the panel sits grey (spec Q6).
+# ---------------------------------------------------------------------------
+EF_PAIRS=""
+EF_OK=0
+parse_expected_feeders() {
+	_line=$(grep -m1 '^[[:space:]]*local[[:space:]]\+EXPECTED_FEEDERS' "$POLL_LUA" 2>/dev/null) || return 1
+	[ -n "$_line" ] || return 1
+	case $_line in *'{'*'}'*) ;; *) return 1 ;; esac
+	_body=${_line#*\{}
+	_body=${_body%\}*}
+	_out=""
+	_saved_ifs=$IFS
+	IFS=','
+	for _kv in $_body; do
+		_k=$(printf '%s' "$_kv" | tr -d ' \t')
+		case $_k in
+		*=*) ;;
+		*) continue ;;
+		esac
+		_name=${_k%%=*}
+		_val=${_k#*=}
+		case $_name in ''|*[!a-z_]*) IFS=$_saved_ifs; return 1 ;; esac
+		case $_val in ''|*[!0-9]*) IFS=$_saved_ifs; return 1 ;; esac
+		_out="$_out $_name=$_val"
+	done
+	IFS=$_saved_ifs
+	[ -n "$_out" ] || return 1
+	EF_PAIRS=$_out
+	return 0
+}
+
+ef_get() {
+	for _kv in $EF_PAIRS; do
+		case $_kv in "$1="*) printf '%s' "${_kv#*=}"; return 0 ;; esac
+	done
+	return 1
+}
+
+# ---------------------------------------------------------------------------
+# manifest access
+# ---------------------------------------------------------------------------
+# Emits "group kind target expect phase" per non-comment line, phase defaulted.
+manifest_rows() {
+	printf '%s\n' "$MANIFEST" | while IFS= read -r _l; do
+		case $_l in ''|'#'*) continue ;; esac
+		# shellcheck disable=SC2086
+		set -- $_l
+		[ $# -ge 4 ] || continue
+		_ph=${5:-live}
+		printf '%s %s %s %s %s\n' "$1" "$2" "$3" "$4" "$_ph"
+	done
+}
+
+manifest_group() { manifest_rows | while read -r g k t e p; do [ "$g" = "$1" ] && [ "$p" = live ] && printf '%s %s %s\n' "$k" "$t" "$e"; done; }
+manifest_pending() { manifest_rows | while read -r g k t e p; do [ "$p" = pending ] && printf '%s %s %s\n' "$k" "$t" "$e"; done; }
+
+# ---------------------------------------------------------------------------
+# checkers
+# ---------------------------------------------------------------------------
+uprop() { systemctl show "$1" -p "$2" --value 2>/dev/null; }
+
+check_unit() {
+	_u=$1; _e=$2
+	_load=$(uprop "$_u" LoadState)
+	if [ "$_load" = not-found ] || [ -z "$_load" ]; then
+		emit FAIL "$_u" "unit not loaded"
+		return
+	fi
+	_act=$(systemctl is-active "$_u" 2>/dev/null)
+	_ena=$(systemctl is-enabled "$_u" 2>/dev/null)
+	[ -n "$_act" ] || _act=unknown
+	[ -n "$_ena" ] || _ena=unknown
+
+	case $_e in
+	running)
+		if [ "$_act" = active ] && [ "$_ena" = enabled ]; then
+			emit OK "$_u" "active, enabled"
+		elif [ "$_act" = active ]; then
+			# Fires normally until the next reboot, then is silently gone.
+			emit FAIL "$_u" "active but $_ena (gone after reboot)"
+		else
+			if [ "$_u" != nas-xvfb.service ] && [ "$XVFB_DOWN" -eq 1 ]; then
+				emit CONS "$_u" "$_act, $_ena -- Requires=nas-xvfb.service"
+			else
+				emit FAIL "$_u" "$_act, $_ena"
+			fi
+			[ "$_u" = nas-xvfb.service ] && XVFB_DOWN=1
+		fi
+		;;
+	triggered)
+		# Mechanical guard: only systemd may vouch that a unit is idle-by-design.
+		_tb=$(uprop "$_u" TriggeredBy)
+		if [ -z "$_tb" ]; then
+			emit FAIL "$_u" "MANIFEST ERROR: triggered declared but TriggeredBy is empty"
+			return
+		fi
+		_as=$(uprop "$_u" ActiveState)
+		case $_as in
+		# A oneshot mid-run reads 'activating', NOT 'active' -- measured, five
+		# consecutive samples. Accepting only {inactive,active} false-alarms
+		# whenever the unit is busy, which is the trap this accept-set exists
+		# to avoid. Written as a case, never as `A || B && C`: that idiom's
+		# precedence has already produced a real defect on this box.
+		active|activating)
+			emit OK "$_u" "$_as -- mid-run, idle-by-design, ok either way"
+			;;
+		inactive|deactivating)
+			emit OK "$_u" "$_as -- idle-by-design, ok either way"
+			;;
+		failed) emit FAIL "$_u" "failed" ;;
+		'')     emit ERR  "$_u" "ActiveState unreadable" ;;
+		*)      emit FAIL "$_u" "unexpected state: $_as" ;;
+		esac
+		;;
+	timer)
+		if [ "$_act" != active ] || [ "$_ena" != enabled ]; then
+			emit FAIL "$_u" "$_act, $_ena"
+			return
+		fi
+		_ne=$(uprop "$_u" NextElapseUSecRealtime)
+		if [ -z "$_ne" ] || [ "$_ne" = n/a ]; then
+			emit ERR "$_u" "active, enabled, but next elapse unreadable"
+			return
+		fi
+		_nes=$(date -d "$_ne" +%s 2>/dev/null)
+		if [ -z "$_nes" ]; then
+			emit ERR "$_u" "active, enabled, next elapse unparseable: $_ne"
+		elif [ "$_nes" -gt "$NOW" ]; then
+			emit OK "$_u" "active, enabled, next $_ne"
+		else
+			emit FAIL "$_u" "next elapse is in the past: $_ne"
+		fi
+		;;
+	masked)
+		if [ "$_ena" = masked ]; then
+			emit OK "$_u" "masked, as declared"
+		else
+			emit FAIL "$_u" "$_ena -- expected masked (would double-drive snapshots)"
+		fi
+		;;
+	execstart:*)
+		_want=${_e#execstart:}
+		_es=$(uprop "$_u" ExecStart)
+		if [ -z "$_es" ]; then
+			emit ERR "$_u" "ExecStart unreadable"
+		else
+			case $_es in
+			*"$_want"*) emit OK "$_u" "ExecStart carries '$_want'" ;;
+			*) emit FAIL "$_u" "ExecStart missing '$_want' -- script/unit deployed out of step" ;;
+			esac
+		fi
+		;;
+	*) emit ERR "$_u" "unknown expect keyword: $_e" ;;
+	esac
+}
+
+check_path() {
+	_p=$1; _e=$2
+	# One missing state dir fans out to every file under it; report the cause.
+	_cons=0
+	case $_p in
+	"$STATE_DIR"/*) [ "$STATEDIR_DOWN" -eq 1 ] && _cons=1 ;;
+	esac
+
+	if [ ! -e "$_p" ]; then
+		if absent_is_unknown "$_p"; then
+			emit PRIV "$_p" "parent unreadable, absence unproven"
+		elif [ "$_cons" -eq 1 ]; then
+			emit CONS "$_p" "absent -- $STATE_DIR missing"
+		else
+			emit FAIL "$_p" "absent"
+			[ "$_p" = "$STATE_DIR" ] && STATEDIR_DOWN=1
+		fi
+		return
+	fi
+
+	case $_e in
+	exec)
+		if [ ! -f "$_p" ]; then emit FAIL "$_p" "not a regular file"
+		elif [ ! -x "$_p" ]; then emit FAIL "$_p" "present but not executable"
+		else emit OK "$_p" "executable"; fi
+		;;
+	file)
+		if [ ! -f "$_p" ]; then emit FAIL "$_p" "not a regular file"
+		elif [ ! -r "$_p" ] && [ "$(id -u)" -ne 0 ]; then emit PRIV "$_p" "unreadable"
+		elif [ ! -s "$_p" ]; then emit FAIL "$_p" "present but EMPTY"
+		else emit OK "$_p" "present, non-empty"; fi
+		;;
+	exists)
+		emit OK "$_p" "present"
+		;;
+	dir:*)
+		_want=${_e#dir:}
+		if [ ! -d "$_p" ]; then
+			emit FAIL "$_p" "not a directory"
+			return
+		fi
+		_mode=$(stat -c %a "$_p" 2>/dev/null)
+		if [ -z "$_mode" ]; then
+			emit ERR "$_p" "mode unreadable"
+		elif [ "$_mode" = "$_want" ]; then
+			emit OK "$_p" "dir, mode $_mode"
+		else
+			# Mode drift is evidence the tmpfiles stanza did not apply -- the
+			# documented cause of the 2026-07-18 silent-grey failure.
+			emit FAIL "$_p" "mode $_mode, expected $_want (tmpfiles stanza may not have applied)"
+		fi
+		;;
+	luac)
+		if [ ! -s "$_p" ]; then
+			emit FAIL "$_p" "present but EMPTY"
+		elif ! command -v luac5.1 >/dev/null 2>&1; then
+			emit ERR "$_p" "luac5.1 not on PATH, cannot syntax-check"
+		elif luac5.1 -p "$_p" >/dev/null 2>&1; then
+			# Necessary, not sufficient: conky runs Lua 5.4, this checks 5.1.
+			emit OK "$_p" "present, luac5.1 -p passes (5.1 parse only; conky runs 5.4)"
+		else
+			emit FAIL "$_p" "luac5.1 -p FAILS -- a saved syntax error blanks the panel"
+		fi
+		;;
+	hb:@*)
+		_feeder=$(hb_feeder "$_e")
+		_hbunit=$(hb_unit "$_e")
+		if [ "$EF_OK" -ne 1 ]; then
+			emit ERR "$_p" "EXPECTED_FEEDERS unparseable in $POLL_LUA"
+			return
+		fi
+		_max=$(ef_get "$_feeder") || {
+			emit FAIL "$_p" "feeder '$_feeder' not in EXPECTED_FEEDERS"
+			return
+		}
+		_ep=$(head -c 64 "$_p" 2>/dev/null | tr -d ' \t\n')
+		case ${_ep:-x} in
+		''|*[!0-9]*) emit ERR "$_p" "heartbeat content is not an epoch: '${_ep}'" ; return ;;
+		esac
+		_age=$((NOW - _ep))
+		if [ "$_age" -le "$_max" ]; then
+			emit OK "$_p" "${_age}s old (max ${_max}s)"
+		else
+			emit FAIL "$_p" "STALE: ${_age}s old, max ${_max}s -- this is what greys the panel"
+			stale_hints "$_ep" "$_hbunit"
+		fi
+		;;
+	freshts:*)
+		_max=${_e#freshts:}
+		_ep=$(sed -n 's/^ts=\([0-9][0-9]*\).*/\1/p' "$_p" 2>/dev/null | head -1)
+		if [ -z "$_ep" ]; then
+			emit ERR "$_p" "no 'ts=<epoch>' line found"
+			return
+		fi
+		_age=$((NOW - _ep))
+		if [ "$_age" -le "$_max" ]; then
+			emit OK "$_p" "${_age}s old (max ${_max}s)"
+		else
+			emit FAIL "$_p" "STALE: ${_age}s old, max ${_max}s"
+		fi
+		;;
+	fresh:*)
+		_max=${_e#fresh:}
+		_mt=$(stat -c %Y "$_p" 2>/dev/null)
+		if [ -z "$_mt" ]; then
+			emit ERR "$_p" "mtime unreadable"
+			return
+		fi
+		_age=$((NOW - _mt))
+		if [ "$_age" -le "$_max" ]; then
+			emit OK "$_p" "${_age}s old (max ${_max}s)"
+		else
+			emit FAIL "$_p" "STALE: ${_age}s old, max ${_max}s -- panel is not updating"
+		fi
+		;;
+	*) emit ERR "$_p" "unknown expect keyword: $_e" ;;
+	esac
+}
+
+check_dep() {
+	if command -v "$1" >/dev/null 2>&1; then
+		emit OK "$1" "on PATH: $(command -v "$1")"
+	else
+		emit FAIL "$1" "not on PATH"
+	fi
+}
+
+# zpool/zfs list are metadata reads served from ARC. zdb is banned: it bypasses
+# ARC and wakes the whole array. Spin-down was removed 2026-08-04 and the pool
+# HDDs now spin 24/7, but the rule outlived it -- do not relax on those grounds.
+ZFS_LIST=""
+POOL_DOWN=0
+load_zfs() {
+	ZFS_LIST=$(zfs list -H -o name -r vault 2>/dev/null)
+	return 0
+}
+
+check_zfs() {
+	_t=$1; _e=$2
+	case $_e in
+	pool)
+		if ! command -v zpool >/dev/null 2>&1; then
+			emit ERR "$_t" "zpool not on PATH"; POOL_DOWN=1; return
+		fi
+		_h=$(zpool list -H -o name,health "$_t" 2>/dev/null)
+		if [ -z "$_h" ]; then
+			emit FAIL "$_t" "pool not imported"
+			POOL_DOWN=1
+		else
+			# Presence, not health -- health has an owner (nas-feed-zpool).
+			emit OK "$_t" "imported ($(printf '%s' "$_h" | awk '{print $2}'))"
+		fi
+		;;
+	dataset)
+		if [ "$POOL_DOWN" -eq 1 ]; then emit CONS "$_t" "unverifiable -- vault not imported"; return; fi
+		if printf '%s\n' "$ZFS_LIST" | grep -qx "$_t"; then
+			emit OK "$_t" "present"
+		else
+			emit FAIL "$_t" "dataset absent"
+		fi
+		;;
+	quota:*)
+		_want=${_e#quota:}
+		if [ "$POOL_DOWN" -eq 1 ]; then emit CONS "$_t" "unverifiable -- vault not imported"; return; fi
+		if ! printf '%s\n' "$ZFS_LIST" | grep -qx "$_t"; then
+			emit FAIL "$_t" "dataset absent"
+			return
+		fi
+		_v=$(zfs get -H -o value quota "$_t" 2>/dev/null)
+		if [ -z "$_v" ]; then emit ERR "$_t" "quota unreadable"
+		elif [ "$_v" = "$_want" ]; then emit OK "$_t" "present, quota $_v"
+		else emit FAIL "$_t" "quota $_v, expected $_want"; fi
+		;;
+	prop:*)
+		_kv=${_e#prop:}
+		_pn=${_kv%%=*}
+		_want=${_kv#*=}
+		if [ "$POOL_DOWN" -eq 1 ]; then emit CONS "$_t" "unverifiable -- vault not imported"; return; fi
+		_v=$(zfs get -H -o value "$_pn" "$_t" 2>/dev/null)
+		if [ -z "$_v" ]; then emit ERR "$_t" "$_pn unreadable"
+		elif [ "$_v" = "$_want" ]; then emit OK "$_t" "$_pn=$_v"
+		else emit FAIL "$_t" "$_pn=$_v, expected $_want"; fi
+		;;
+	*) emit ERR "$_t" "unknown expect keyword: $_e" ;;
+	esac
+}
+
+# ---------------------------------------------------------------------------
+# groups with coded (non-manifest) checks
+# ---------------------------------------------------------------------------
+
+# The ARC cap is TWO checks: sysfs is what is in force now, modprobe.d is what
+# survives a reboot. They can disagree, and each failure mode is silent.
+check_arc() {
+	if [ -r "$ARC_SYSFS" ]; then
+		_live=$(cat "$ARC_SYSFS" 2>/dev/null)
+		if [ "$_live" = "$ARC_EXPECT" ]; then
+			emit OK "zfs_arc_max (live)" "$_live"
+		else
+			emit FAIL "zfs_arc_max (live)" "$_live, expected $ARC_EXPECT"
+		fi
+	else
+		emit ERR "zfs_arc_max (live)" "$ARC_SYSFS unreadable"
+	fi
+
+	if [ ! -r "$MODPROBE_ZFS" ]; then
+		emit ERR "zfs_arc_max (config)" "$MODPROBE_ZFS unreadable"
+		return
+	fi
+	_cfg=$(sed -n 's/^[[:space:]]*options[[:space:]]\+zfs[[:space:]].*zfs_arc_max=\([0-9][0-9]*\).*/\1/p' "$MODPROBE_ZFS" | head -1)
+	if [ -z "$_cfg" ]; then
+		emit FAIL "zfs_arc_max (config)" "no zfs_arc_max line -- live cap vanishes at next boot"
+	elif [ "$_cfg" = "$ARC_EXPECT" ]; then
+		emit OK "zfs_arc_max (config)" "$_cfg"
+	else
+		emit FAIL "zfs_arc_max (config)" "$_cfg, expected $ARC_EXPECT"
+	fi
+}
+
+check_driver() {
+	if lsmod 2>/dev/null | grep -q '^beadaDRM '; then
+		emit OK "beadaDRM module" "loaded"
+	else
+		emit FAIL "beadaDRM module" "not loaded -- panel cannot render"
+	fi
+
+	if ! command -v dkms >/dev/null 2>&1; then
+		emit ERR "$DKMS_MODULE DKMS" "dkms not on PATH"
+	else
+		# stdout ONLY: dkms emits readelf warnings on stderr on this box, and a
+		# parser that merges the streams reports UNKNOWN on a healthy driver.
+		# Must match the RUNNING kernel: it lists every kernel ever built for.
+		_ds=$(dkms status 2>/dev/null | grep "^$DKMS_MODULE/" | grep "$KREL")
+		if [ -z "$_ds" ]; then
+			if [ "$(id -u)" -ne 0 ]; then
+				emit PRIV "$DKMS_MODULE DKMS" "no entry for $KREL (dkms may need root)"
+			else
+				emit FAIL "$DKMS_MODULE DKMS" "no build for running kernel $KREL -- panel dies at next boot"
+			fi
+		elif printf '%s' "$_ds" | grep -q installed; then
+			emit OK "$DKMS_MODULE DKMS" "installed for $KREL"
+		else
+			emit FAIL "$DKMS_MODULE DKMS" "present but not installed for $KREL: $_ds"
+		fi
+	fi
+
+	# Resolve the panel fbdev BY NAME. The index is a cold-boot race: on a cold
+	# boot i915 registers late and the USB panel can take fb0.
+	_found=""
+	for _n in /sys/class/graphics/fb*/name; do
+		[ -r "$_n" ] || continue
+		if [ "$(cat "$_n" 2>/dev/null)" = "$FBDEV_NAME" ]; then
+			_found=$(dirname "$_n")
+			break
+		fi
+	done
+	if [ -n "$_found" ]; then
+		emit OK "panel fbdev" "$FBDEV_NAME at $(basename "$_found")"
+	else
+		emit FAIL "panel fbdev" "no framebuffer named $FBDEV_NAME"
+	fi
+
+	# DRM connector, resolved BY GLOB -- the card index is racy for the same
+	# reason the fbdev index is. Absence is NOT this check's failure: an
+	# unplugged panel is already reported by the two checks above (spec I8).
+	_hits=""
+	_count=0
+	for _c in /sys/class/drm/card*-USB-*; do
+		[ -d "$_c" ] || continue
+		_count=$((_count + 1))
+		_hits=$_c
+	done
+	if [ "$_count" -eq 0 ]; then
+		:
+	elif [ "$_count" -gt 1 ]; then
+		emit ERR "panel DRM connector" "glob matched $_count nodes, expected 1"
+	else
+		_status=$(cat "$_hits/status" 2>/dev/null)
+		_enabled=$(cat "$_hits/enabled" 2>/dev/null)
+		if [ -z "$_status" ] || [ -z "$_enabled" ]; then
+			emit ERR "panel DRM connector" "$(basename "$_hits"): status/enabled unreadable"
+		elif [ "$_status" = connected ] && [ "$_enabled" = disabled ]; then
+			emit FAIL "panel DRM connector" "connected but pipe DISABLED -- panel dark, needs a modeset"
+		else
+			emit OK "panel DRM connector" "$(basename "$_hits"): $_status, $_enabled"
+		fi
+	fi
+}
+
+# Q6 bidirectional: a registered feeder the manifest ignores is a blind spot;
+# a declared feeder that is not registered beats but greys nothing if it stops.
+check_feeder_symmetry() {
+	if [ "$EF_OK" -ne 1 ]; then
+		emit ERR "EXPECTED_FEEDERS" "unparseable in $POLL_LUA -- freshness group is unproven"
+		return
+	fi
+	_declared=$(manifest_rows | while read -r g k t e p; do
+		case $e in hb:@*) hb_feeder "$e"; printf '\n' ;; esac
+	done)
+	# Each heartbeat links the service that writes it (hb:@NAME=UNIT), and that
+	# service must itself be declared in group B -- so a typo or a renamed
+	# unit is a FAIL here, never a stale-heartbeat explanation that silently
+	# reads nothing. A manifest error, reported apart from the heartbeat's own
+	# verdict, which never depends on the link. Heredoc, not a pipe: emit must
+	# run in this shell or its counters and output are lost in a subshell.
+	_units=$(manifest_group B | while read -r k t e; do printf '%s\n' "$t"; done)
+	while read -r g k t e p; do
+		case $e in hb:@*) ;; *) continue ;; esac
+		_n=$(hb_feeder "$e"); _u=$(hb_unit "$e")
+		if [ -z "$_u" ]; then
+			emit FAIL "manifest:$_n" "MANIFEST ERROR: no service linked (write hb:@$_n=UNIT)"
+		elif ! printf '%s\n' "$_units" | grep -qx "$_u"; then
+			emit FAIL "manifest:$_n" "MANIFEST ERROR: links $_u, which group B does not declare"
+		fi
+	done <<EOF
+$(manifest_rows)
+EOF
+	for _kv in $EF_PAIRS; do
+		_n=${_kv%%=*}
+		if ! printf '%s\n' "$_declared" | grep -qx "$_n"; then
+			emit FAIL "EXPECTED_FEEDERS:$_n" "registered in poll.lua but not declared here -- blind spot"
+		fi
+	done
+	for _n in $_declared; do
+		if ! ef_get "$_n" >/dev/null 2>&1; then
+			emit FAIL "manifest:$_n" "declared here but not in EXPECTED_FEEDERS -- nothing greys if it stops"
+		fi
+	done
+}
+
+check_pending() {
+	manifest_pending | while read -r k t e; do
+		_present=0
+		case $k in
+		path) [ -e "$t" ] && _present=1 ;;
+		unit) _l=$(uprop "$t" LoadState); [ -n "$_l" ] && [ "$_l" != not-found ] && _present=1 ;;
+		zfs)  printf '%s\n' "$ZFS_LIST" | grep -qx "$t" && _present=1 ;;
+		dep)  command -v "$t" >/dev/null 2>&1 && _present=1 ;;
+		esac
+		if [ "$_present" -eq 1 ]; then
+			printf 'FAIL %s\n' "$t"
+		else
+			printf 'OK %s\n' "$t"
+		fi
+	done
+}
+
+# H: the manifest is the exclusion list, BOTH phases -- a pending item that
+# appeared is group I's finding, not a surprise (spec: H and I must not
+# double-report).
+check_surprise() {
+	_declared=$(manifest_rows | while read -r g k t e p; do printf '%s\n' "$t"; done | sort -u)
+
+	systemctl list-units 'nas*' --all --plain --no-legend --no-pager 2>/dev/null \
+	| awk '{print $1}' | while read -r _u; do
+		[ -n "$_u" ] || continue
+		printf '%s\n' "$_declared" | grep -qx "$_u" || printf 'unit %s\n' "$_u"
+	done
+
+	for _b in /usr/local/bin/nas-*; do
+		[ -f "$_b" ] || continue
+		case $_b in *.bak.*) continue ;; esac
+		printf '%s\n' "$_declared" | grep -qx "$_b" || printf 'exec %s\n' "$_b"
+	done
+}
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+while [ $# -gt 0 ]; do
+	case $1 in
+	--quiet|-q) QUIET=1 ;;
+	--help|-h)  usage; exit 0 ;;
+	*) printf 'nas-doctor: unknown argument: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+	esac
+	shift
+done
+
+NOW=$(date +%s)
+KREL=$(uname -r)
+XVFB_DOWN=0
+STATEDIR_DOWN=0
+
+parse_expected_feeders && EF_OK=1
+load_zfs
+
+# Dependency order, so the earliest failure explains the later ones.
+gstart "zfs substrate"
+while read -r k t e; do check_zfs "$t" "$e"; done <<EOF
+$(manifest_group J)
+EOF
+check_arc
+gend
+
+gstart "dependencies"
+while read -r k t e; do check_dep "$t"; done <<EOF
+$(manifest_group F)
+EOF
+gend
+
+gstart "executables"
+while read -r k t e; do check_path "$t" "$e"; done <<EOF
+$(manifest_group A)
+EOF
+gend
+
+gstart "units"
+while read -r k t e; do check_unit "$t" "$e"; done <<EOF
+$(manifest_group B)
+EOF
+gend
+
+gstart "live config"
+while read -r k t e; do check_path "$t" "$e"; done <<EOF
+$(manifest_group C)
+EOF
+gend
+
+gstart "state tree"
+while read -r k t e; do check_path "$t" "$e"; done <<EOF
+$(manifest_group D)
+EOF
+gend
+
+gstart "freshness"
+check_clock
+while read -r k t e; do check_path "$t" "$e"; done <<EOF
+$(manifest_group E)
+EOF
+check_feeder_symmetry
+gend
+
+gstart "driver"
+check_driver
+gend
+
+gstart "pending (expected absent -- control group)"
+_pending=0
+while read -r _st _t; do
+	[ -n "${_t:-}" ] || continue
+	_pending=$((_pending + 1))
+	if [ "$_st" = FAIL ]; then
+		emit FAIL "$_t" "PRESENT -- manifest stale: promote to live"
+	else
+		emit OK "$_t" "absent, as expected"
+	fi
+done <<EOF
+$(check_pending)
+EOF
+# Promoting the last pending item empties this block, which would silently
+# retire the ONLY detector for a checker stuck on "present" -- the failure the
+# live manifest is structurally blind to. Not a box fault, so not a FAIL, but
+# it must never disappear quietly.
+if [ "$_pending" -eq 0 ]; then
+	emit OK "control group" "EMPTY -- nothing asserted absent, so this run does not self-test"
+fi
+gend
+
+gstart "undeclared (surprise pass)"
+_surprises=0
+while read -r _k _t; do
+	[ -n "${_t:-}" ] || continue
+	_surprises=$((_surprises + 1))
+	emit FAIL "$_t" "live $_k not declared in the manifest"
+done <<EOF
+$(check_surprise)
+EOF
+# A group that prints nothing is indistinguishable from a group that never
+# ran, which defeats the point of a checklist. Say the clean result out loud.
+if [ "$_surprises" -eq 0 ]; then
+	emit OK "surprise pass" "every live nas unit and binary is declared"
+fi
+gend
+
+# ---------------------------------------------------------------------------
+# summary + the boundary of the claim (spec 1.1)
+# ---------------------------------------------------------------------------
+rc=0
+if [ "$n_fail" -gt 0 ]; then rc=1
+elif [ "$n_err" -gt 0 ]; then rc=3
+fi
+
+_sum="$n_ok OK  $n_fail FAIL"
+[ "$n_cons" -gt 0 ] && _sum="$_sum  ($n_cons consequence(s) not counted)"
+[ "$n_err" -gt 0 ]  && _sum="$_sum  $n_err UNKNOWN(error)"
+[ "$n_priv" -gt 0 ] && _sum="$_sum  $n_priv UNKNOWN(privilege)"
+printf '%s   rc %s\n' "$_sum" "$rc"
+
+if [ "$n_priv" -gt 0 ]; then
+	printf '%s check(s) need root (rerun with sudo for a complete answer)\n' "$n_priv"
+fi
+
+printf '\nThis checks that files are present and services are in the right state.\n'
+printf 'It does NOT prove the system works -- in particular it cannot see the\n'
+printf 'panel. Every unit here can be green while the panel is dark or frozen;\n'
+printf 'only looking at it, or an fbdump, settles that.\n'
+if [ "$QUIET" -eq 1 ]; then
+	printf 'Quiet mode hides the pending control group, so this run does not show\n'
+	printf 'that the doctor own detection is working. Run without --quiet for that.\n'
+fi
+
+exit "$rc"

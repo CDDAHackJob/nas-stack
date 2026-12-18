@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""
+nas-fbcopy -- copy a headless Xvfb framebuffer to the USB status panel.
+
+    conky -> Xvfb :1 (800x480, in memory) -> nas-fbcopy -> /dev/fb1 -> beadaDRM -> panel
+
+Why this exists instead of running a real X server on the panel:
+
+A real X server that owns card1 becomes a DRM master and does modesets. On this
+box it lives on a non-active VT, and it periodically clears its framebuffer to
+black and re-runs a modeset -- which reaches the panel as black frames and looks
+like flicker. Xvfb renders purely into memory: no VT, no DRM master, no modeset.
+The fbdev client (/dev/fb1) is then the ONLY DRM client on card1, so nothing can
+fight it for the CRTC.
+
+Xvfb's -fbdir file is in XWD format: a 100+ byte header plus a colormap, then the
+raw pixels. Both Xvfb (24-depth) and /dev/fb1 (XRGB8888) are 32bpp little-endian
+with identical channel masks, so the pixel copy is a straight memcpy -- the driver
+does the XRGB8888 -> RGB565 conversion itself.
+
+Frames are only pushed when the image actually changes; a static display costs no
+USB bandwidth at all.
+"""
+
+import mmap
+import os
+import struct
+import sys
+import time
+
+XVFB_FB = os.environ.get("NAS_XVFB_FB", "/dev/shm/Xvfb_screen0")
+POLL_INTERVAL = float(os.environ.get("NAS_POLL", "0.25"))
+
+# The panel driver's fbdev name, as reported in /sys/class/graphics/fbN/name.
+PANEL_FB_NAME = "beadadrmfb"
+
+
+def find_fbdev():
+    """Single scan of /sys/class/graphics for the panel fbdev, by name. None if absent.
+
+    Never a fixed number: the fbdev index is a boot-time race (i915 registers its
+    fbdev emulation late on a cold boot, so the USB panel can land on fb0 one boot
+    and fb1 the next) and a reconnect after unplug can land on yet another index.
+    Selecting by /sys/class/graphics/fbN/name == beadadrmfb is immune to all of
+    that. NAS_FBDEV still forces a specific node when set.
+    """
+    override = os.environ.get("NAS_FBDEV")
+    if override:
+        return override if os.path.exists(override) else None
+
+    graphics = "/sys/class/graphics"
+    for entry in sorted(os.listdir(graphics)):
+        if not entry.startswith("fb") or not entry[2:].isdigit():
+            continue
+        try:
+            with open(os.path.join(graphics, entry, "name")) as f:
+                if f.read().strip() == PANEL_FB_NAME:
+                    return f"/dev/{entry}"
+        except OSError:
+            continue
+    return None
+
+
+def resolve_fbdev():
+    """Bounded wait (~60s) for the panel fbdev to first appear, for startup only.
+
+    A panel that never shows up at all is a real fault (driver/hardware), so this
+    fails fast rather than hanging systemd unit ordering forever. A panel that
+    goes away AFTER startup is not a fault -- see wait_and_open_panel().
+    """
+    for _ in range(300):  # up to ~60s, mirroring wait_for(); panel may enumerate late
+        found = find_fbdev()
+        if found:
+            return found
+        time.sleep(0.2)
+    sys.exit(f"nas-fbcopy: no framebuffer named {PANEL_FB_NAME!r} found")
+
+
+def wait_and_open_panel():
+    """Wait, indefinitely, for the panel fbdev to (re)appear, and open it.
+
+    Used both at startup (after the bounded resolve_fbdev() above) and after a
+    live unplug. Unlike resolve_fbdev(), this never gives up: an unplugged panel
+    may stay unplugged for minutes or days, and there is nothing broken to bail
+    out on -- the caller should just keep waiting so a replug resumes on its own,
+    with no systemd restart (and no restart-limit) involved.
+    """
+    while True:
+        fbdev = find_fbdev()
+        if fbdev is None:
+            time.sleep(2.0)
+            continue
+        try:
+            dst = open(fbdev, "wb", buffering=0)
+        except OSError:
+            # Seen between find_fbdev() confirming the node and the open() --
+            # e.g. a connector still bouncing mid-seat. Just retry.
+            time.sleep(2.0)
+            continue
+        unblank(fbdev)
+        return fbdev, dst
+
+
+def unblank(fbdev):
+    """Force the DRM pipe enabled after a (re)probe.
+
+    A fresh probe leaves the connector 'connected' but the pipe 'disabled' --
+    nothing ever fires the initial modeset/atomic-commit that a cold boot gets
+    for free from the generic fbdev/fbcon bring-up. Writing 0 (FB_BLANK_UNBLANK)
+    to the fbdev's sysfs 'blank' file drives drm_fb_helper_blank(), which does
+    that commit. Cheap and idempotent -- harmless if the pipe is already
+    enabled, so this runs on every (re)connect, cold boot included.
+    """
+    name = os.path.basename(fbdev)
+    try:
+        with open(f"/sys/class/graphics/{name}/blank", "w") as f:
+            f.write("0")
+    except OSError:
+        pass  # best-effort; a frame push will still reach the driver either way
+
+
+def xwd_geometry(path):
+    """Return (pixel_offset, width, height, bytes_per_line, bpp) from the XWD header."""
+    with open(path, "rb") as f:
+        hdr = f.read(100)
+    if len(hdr) < 100:
+        raise RuntimeError(f"{path}: too short to be an XWD dump")
+
+    (header_size, _ver, _fmt, _depth, width, height, _xoff, _border, _bmunit,
+     _bmbitorder, _bmpad, bits_per_pixel, bytes_per_line) = struct.unpack(">13I", hdr[:52])
+    ncolors = struct.unpack(">I", hdr[76:80])[0]
+
+    if bits_per_pixel != 32:
+        raise RuntimeError(f"{path}: expected 32bpp, got {bits_per_pixel}")
+
+    # Pixels follow the header and the colormap (12 bytes per XWDColor entry).
+    return header_size + ncolors * 12, width, height, bytes_per_line, bits_per_pixel
+
+
+def wait_for(path, what):
+    for _ in range(300):  # up to ~60s
+        if os.path.exists(path):
+            return
+        time.sleep(0.2)
+    sys.exit(f"nas-fbcopy: timed out waiting for {what} ({path})")
+
+
+def open_source():
+    """Open + mmap the Xvfb framebuffer and derive its geometry.
+
+    Returns (src_f, src, offset, nbytes, ino, size). Waits for the file to
+    exist first, so this also serves the reopen-after-Xvfb-restart path
+    (BUG-026): a restarting Xvfb briefly removes/recreates the shm file.
+    """
+    wait_for(XVFB_FB, "Xvfb framebuffer")
+    offset, width, height, stride, _bpp = xwd_geometry(XVFB_FB)
+    nbytes = stride * height
+    src_f = open(XVFB_FB, "rb")
+    src = mmap.mmap(src_f.fileno(), 0, access=mmap.ACCESS_READ)
+    st = os.fstat(src_f.fileno())
+    print(f"nas-fbcopy: source {width}x{height} stride={stride} "
+          f"offset={offset} ino={st.st_ino}", flush=True)
+    return src_f, src, offset, nbytes, st.st_ino, st.st_size
+
+
+def close_source(src_f, src):
+    for obj in (src, src_f):
+        try:
+            obj.close()
+        except (OSError, ValueError):
+            pass
+
+
+def main():
+    wait_for(XVFB_FB, "Xvfb framebuffer")
+    resolve_fbdev()  # bounded startup check -- exits if the panel never shows up at all
+    FBDEV, dst = wait_and_open_panel()
+
+    src_f, src, offset, nbytes, src_ino, src_size = open_source()
+    print(f"nas-fbcopy: -> {FBDEV}, poll={POLL_INTERVAL}s", flush=True)
+
+    last = None
+    while True:
+        # Source-side self-heal (BUG-026). The panel/write side always had
+        # reconnect handling; the Xvfb/source side had NONE -- geometry and
+        # the mmap were derived once at startup, so an Xvfb restart either
+        # froze the panel on the last frame forever (new inode, old mmap
+        # pointing at an orphaned file) or killed the process with an
+        # uncatchable SIGBUS (truncation-in-place, page touch past EOF).
+        # A stat per cycle (4/s, trivial) catches both shapes BEFORE any
+        # page is touched.
+        try:
+            st = os.stat(XVFB_FB)
+        except OSError:
+            st = None
+        if st is None or st.st_ino != src_ino or st.st_size != src_size:
+            print("nas-fbcopy: Xvfb framebuffer changed/vanished "
+                  "(Xvfb restarted?), reopening source", flush=True)
+            close_source(src_f, src)
+            src_f, src, offset, nbytes, src_ino, src_size = open_source()
+            last = None
+            continue
+
+        frame = src[offset:offset + nbytes]
+        if frame != last:
+            try:
+                dst.seek(0)
+                written = dst.write(frame)
+                # Short-write check (BUG-027): raw unbuffered write() may
+                # return fewer bytes than given WITHOUT raising -- the old
+                # code discarded the return value and set last anyway, so a
+                # torn frame persisted until content next changed. Treat a
+                # short write exactly like a write error.
+                if written != len(frame):
+                    raise OSError(f"short write: {written}/{len(frame)} bytes")
+                last = frame
+            except OSError:
+                # Panel unplugged (write raises ENODEV). Stay alive and wait for
+                # it to come back instead of crashing -- dying here and relying
+                # on systemd Restart= risks tripping StartLimitBurst if the
+                # connector bounces (several disconnect/reconnects while being
+                # physically reseated), which would leave the unit permanently
+                # failed until a manual restart.
+                print(f"nas-fbcopy: {FBDEV} gone (panel unplugged?), "
+                      "waiting for reconnect", flush=True)
+                try:
+                    dst.close()
+                except OSError:
+                    pass
+                FBDEV, dst = wait_and_open_panel()
+                print(f"nas-fbcopy: reconnected -> {FBDEV}", flush=True)
+                last = None
+                continue
+        time.sleep(POLL_INTERVAL)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

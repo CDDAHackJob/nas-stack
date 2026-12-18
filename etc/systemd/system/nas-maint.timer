@@ -1,0 +1,8 @@
+[Unit]
+Description=Nightly vault maintenance candidate window (script decides what is owed)
+[Timer]
+OnCalendar=*-*-* 03:00:00
+Persistent=true
+AccuracySec=1min
+[Install]
+WantedBy=timers.target

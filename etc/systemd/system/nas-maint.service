@@ -1,0 +1,43 @@
+[Unit]
+Description=NAS vault maintenance (short weekly / scrub monthly / long quarterly)
+# After=time-sync.target is belt-and-braces ONLY -- it is NOT the clock
+# protection, and on this box it is inert. Measured 2026-07-21:
+# systemd-time-wait-sync.service is DISABLED, time-sync.target is
+# ActiveState=inactive with WantedBy= (nothing), and systemd-timesyncd
+# shows Before=shutdown.target only -- so nothing pulls the target into
+# the boot transaction and ordering After= it orders against nothing.
+# Even when active it orders against timesyncd STARTING, never against
+# the clock being CORRECT; only systemd-time-wait-sync blocks for actual
+# synchronization. The real guard is step 0's NTPSynchronized check.
+After=time-sync.target zfs-import.target
+Wants=zfs-import.target
+
+[Service]
+Type=notify
+# Type=notify (not oneshot) so WatchdogSec works: nas-maint sends
+# `systemd-notify --ready` once started and `WATCHDOG=1` on each poll cycle.
+# READY=1 MUST be sent as the FIRST action (before the flock check and step 0),
+# so a no-op run (nothing owed) or a skipped run still signals ready and systemd
+# does not flag a spurious start failure when it exits 0 without ever doing work.
+# MUST be `all`, not `main`: a POSIX sh script cannot notify from its own PID --
+# systemd-notify is an external binary and always runs as a child, which `main`
+# rejects ("reception only permitted for main PID"). The service then never
+# reaches ready and hangs until TimeoutStartSec while the script runs on.
+NotifyAccess=all
+# Second layer only -- systemd creates /var/lib/nas-maint at 0755 root:root.
+# The script's own `[ -d ] || mkdir -p` is authoritative, because
+# NAS_MAINT_STATE_DIR is overridable and hand/harness runs get no unit.
+StateDirectory=nas-maint
+# 47h is PROVISIONAL - must exceed a measured full-pool scrub (runs to completion,
+# no pause/budget). Too small = the monthly scrub is killed every month. See Wrinkle #2.
+TimeoutStartSec=47h
+TimeoutStopSec=120
+# WatchdogSec catches a WEDGED orchestrator in minutes (the 47h cap is only the
+# absolute backstop). A few multiples of the poll interval; loop pings keep it fed.
+WatchdogSec=300
+# The verb is REQUIRED (2026-08-08). A bare `nas-maint` no longer runs the
+# nightly window -- it prints usage and exits 2 -- so this line and the
+# script's dispatch are a matched pair that must change together.
+ExecStart=/usr/local/bin/nas-maint scheduled-run
+ExecStopPost=/usr/local/bin/nas-maint-finalize
+# (root by default)

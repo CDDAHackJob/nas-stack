@@ -1,0 +1,343 @@
+#!/bin/sh
+# nas-fanctl -- drive the HDD-bay case fans (pwm7) from the hottest SPINNING
+# vault drive. Artifact 2 of FAN_CONTROL_PLAN.md; read that document before
+# changing any threshold here, because the gate values, their hysteresis bands
+# and the bad-data branches are one interlocking design, not independent knobs.
+#
+# ISOLATION -- the governing constraint. This daemon knows about exactly two
+# things: fans, and the temperatures published in feed-smart.state. It has NO
+# awareness of the maintenance orchestrator, scrubs, self-tests, hd-idle, the
+# pool, or the events counter, and must never acquire any. It reads ONE file it
+# does not own (feed-smart.state) and writes ONE channel plus its own status
+# file. Every proposal to teach it about a maintenance window has been rejected
+# for the same reason: a scrub is not the only thing that heats drives.
+#
+# OWNERSHIP. fanctl owns pwm7 from boot to shutdown, in EVERY state it can be
+# in -- zone 0, all drives parked, blind, or bay at 50 C. Those are different
+# VALUES of one owner, not different owners. The BIOS is trusted with the
+# channel in exactly one circumstance: this service cannot run. That handoff is
+# `pwm7_enable=5` and it lives in the unit's ExecStopPost (artifact 3), NOT in
+# this script -- it must survive SIGKILL, which this process cannot.
+#
+# EVERY ERROR DIRECTION IS UPWARD. The floor bounds how quiet this daemon may
+# ever be; blindness commands maximum. Failures cost noise, never cooling.
+#
+# DELIBERATELY NOT a feeder: no heartbeat, and never registered in poll.lua's
+# EXPECTED_FEEDERS (trap 3 -- a registered component that stops beating greys
+# the WHOLE panel and colours the events counter, which would let a fan fault
+# masquerade as a pool-health signal). Visibility comes from the status file
+# below and the panel's own fan element.
+
+set -u
+
+# --- 0. Seams. Test overrides, every one with a real default, honoured in the
+# DEPLOYED script because hand and harness runs get no unit (the same rule
+# nas-maint records for NAS_MAINT_STATE_DIR).
+STATE_DIR="${NAS_STATE_DIR:-/var/lib/nas-conky}"
+FEED_STATE="$STATE_DIR/feed-smart.state"
+
+RUN_DIR="${NAS_RUN_DIR:-/run}"
+STATUS_DIR="$RUN_DIR/nas-fanctl"
+STATUS_FILE="$STATUS_DIR/status"
+
+INTERVAL="${NAS_FANCTL_INTERVAL:-30}"
+STALE="${NAS_FANCTL_STALE:-900}"
+
+# NAS_HWMON_DIR MUST NEVER FALL BACK. If it is set and no nct6798 is found
+# beneath it, this daemon dies loudly rather than retrying /sys/class/hwmon --
+# a misconfigured test that quietly found the real chip would drive the real
+# bay fans while appearing to pass.
+HWMON_ROOT="${NAS_HWMON_DIR:-/sys/class/hwmon}"
+
+CHIP_NAME="nct6798"
+CH=7                    # pwm7 = the bay fans; fan7_input is its tach.
+
+# --- 0b. Control constants. FLOOR is a lower bound, not a universal fallback:
+# it is commanded in zone 0, when all drives are parked, and during boot grace.
+# A BLIND daemon goes to MAX, never here.
+FLOOR=119               # BIOS-auto value measured at idle; never command less
+PWM_Z1=180
+PWM_MAX=255
+
+RISE_1=45               # zone 0 -> 1
+FALL_1=40               # zone 1 -> 0 (below)
+RISE_2=50               # zone 1 -> 2
+FALL_2=46               # zone 2 -> 1 (below); 45 is the zone-1 anchor both ways
+
+# Temperatures outside this range are treated as corrupt, not as readings.
+TEMP_MIN=0
+TEMP_MAX=99
+
+# Stall detection. Possible ONLY because pwm7 has a tach -- no other channel on
+# this board reports RPM (trap 4). PROVISIONAL: 119 measured ~946 RPM and 255
+# ~1762 RPM, so anything under a few hundred is not turning. Debounced because
+# fans take seconds to spin up and a naive compare right after a gate change
+# false-positives.
+STALL_RPM_MIN=300
+STALL_SETTLE_TICKS=2
+
+log() { printf 'nas-fanctl: %s\n' "$*" >&2; }
+
+# --- 1. Locate the chip BY NAME, never by index. hwmonN numbering is not
+# stable across boots (trap 1) -- writing PWM into whatever hwmon11 happens to
+# be after a reboot is the worst available failure. Re-resolved every tick so a
+# driver re-enumeration is picked up rather than silently written past.
+find_chip() {
+	for d in "$HWMON_ROOT"/hwmon*; do
+		[ -d "$d" ] || continue
+		[ -r "$d/name" ] || continue
+		read -r n < "$d/name" 2>/dev/null || continue
+		[ "$n" = "$CHIP_NAME" ] || continue
+		[ -w "$d/pwm$CH" ] && [ -w "$d/pwm${CH}_enable" ] || continue
+		printf '%s\n' "$d"
+		return 0
+	done
+	return 1
+}
+
+# --- 2. Read the published temperatures. Column 6 is this feature's whole
+# integration point: a number (drive spinning, that is its temperature) or `-`
+# (parked -- excluded from the max, because a parked drive is a COOL drive).
+#
+# Emits: <rows> <valid> <corrupt> <max>
+#   rows    total data rows seen (0 = empty/truncated file -> blind, not cool)
+#   valid   rows carrying an in-range number
+#   corrupt rows carrying something that is neither a number nor `-`
+#   max     hottest valid temperature, or -1 when there is none
+read_temps() {
+	awk -F'\t' -v lo="$TEMP_MIN" -v hi="$TEMP_MAX" '
+		{
+			if (NF < 6) { rows++; corrupt++; next }
+			rows++
+			t = $6
+			if (t == "-") next                      # parked: known cool
+			if (t ~ /^[0-9]+$/ && t + 0 >= lo && t + 0 <= hi) {
+				valid++
+				if (max == "" || t + 0 > max) max = t + 0
+				next
+			}
+			corrupt++                               # garbage / negative / 200 C
+		}
+		END {
+			printf "%d %d %d %d\n", rows + 0, valid + 0, corrupt + 0,
+			       (max == "" ? -1 : max)
+		}
+	' "$FEED_STATE" 2>/dev/null
+}
+
+# --- 3. Hysteresis. The commanded PWM is NOT a pure function of temperature:
+# at 44 C the correct output is 119 if the drives are warming and 180 if they
+# are cooling, so the zone is carried across polls. Rising may skip a zone
+# (err upward); falling steps one zone at a time, so a cooling drive always
+# walks 2 -> 1 -> 0.
+#
+# An EMPTY current zone means "unknown" -- cold start, or re-entry after all
+# drives were parked. Unknown evaluates against the FALLING thresholds, so 44 C
+# lands in zone 1 (180) rather than zone 0. Same overcooling bias as the gates
+# themselves: when the state is genuinely unknown, spend air.
+next_zone() {
+	_t="$1"
+	case "$ZONE" in
+	0)  if   [ "$_t" -ge "$RISE_2" ]; then echo 2
+	    elif [ "$_t" -ge "$RISE_1" ]; then echo 1
+	    else echo 0; fi ;;
+	1)  if   [ "$_t" -ge "$RISE_2" ]; then echo 2
+	    elif [ "$_t" -lt "$FALL_1" ]; then echo 0
+	    else echo 1; fi ;;
+	2)  if   [ "$_t" -lt "$FALL_2" ]; then echo 1
+	    else echo 2; fi ;;
+	*)  if   [ "$_t" -ge "$FALL_2" ]; then echo 2
+	    elif [ "$_t" -ge "$FALL_1" ]; then echo 1
+	    else echo 0; fi ;;
+	esac
+}
+
+zone_pwm() {
+	case "$1" in
+	2) echo "$PWM_MAX" ;;
+	1) echo "$PWM_Z1" ;;
+	*) echo "$FLOOR" ;;
+	esac
+}
+
+# --- 4. Status file, for the panel only. Contract (poll.lua reads it):
+#   <epoch> <zone> [free-form key=value ...]
+# The epoch is INSIDE the file because poll.lua cannot stat -- every staleness
+# check on that side compares a timestamp a writer put there. Trailing fields
+# are ignored by the reader, so they are safe to extend.
+#
+# Published zone: 0/1/2 as commanded, or 3 for a FAULT (stall, or blind-at-max).
+# ABSENCE of this file is what means "service down"; that is the unit's
+# RuntimeDirectory teardown, never something written here. Nothing is written
+# on shutdown for the same reason -- it would be deleted moments later.
+publish() {
+	_z="$1"; _pwm="$2"; _rpm="$3"; _max="$4"; _why="$5"
+	[ -d "$STATUS_DIR" ] || mkdir -p "$STATUS_DIR" 2>/dev/null || return 0
+	_tmp="$STATUS_FILE.$$.tmp"
+	if printf '%s %s pwm=%s rpm=%s max=%s reason=%s\n' \
+		"$(date +%s)" "$_z" "$_pwm" "$_rpm" "$_max" "$_why" > "$_tmp" 2>/dev/null
+	then
+		mv -f "$_tmp" "$STATUS_FILE" 2>/dev/null || rm -f "$_tmp"
+	else
+		rm -f "$_tmp"
+	fi
+}
+
+# --- 5. THE HANDOFF. `nas-fanctl --handoff` writes 5 (BIOS Smart Fan IV) to
+# pwm7_enable and exits. The unit runs it from ExecStopPost, which is the only
+# place that survives SIGKILL -- the one failure this process cannot clean up
+# after itself. Something must own the channel once the daemon is gone, and the
+# BIOS is the only candidate that responds to anything at all.
+#
+# UNCONDITIONAL BY DESIGN: no temperature is read, no zone is consulted, no
+# state file is touched, and there is no branch on how the daemon died. A
+# conditional handoff was specified, drafted and rejected -- it makes the
+# daemon reason about who should own the channel when the answer is always
+# "fanctl, unless it is dead", and it leaves the fans pinned in manual forever
+# if the daemon never comes back. Stopping while the bay is hot needs no
+# special case either: Restart=always with StartLimitIntervalSec=0 means a
+# crash costs seconds, and seconds are nothing against the thermal mass of
+# eight 10 TB drives.
+#
+# It shares find_chip() with the control loop deliberately. A second copy of
+# "resolve the chip by name" here is exactly the restatement that drifts, and
+# it would drift in the one path nobody watches.
+if [ "${1:-}" = "--handoff" ]; then
+	CHIP="$(find_chip)" || {
+		log "FATAL: handoff found no writable $CHIP_NAME under $HWMON_ROOT"
+		exit 1
+	}
+	if printf '5\n' > "$CHIP/pwm${CH}_enable" 2>/dev/null; then
+		log "handoff: pwm${CH}_enable=5, BIOS owns the bay fans"
+		exit 0
+	fi
+	log "FATAL: handoff could not write $CHIP/pwm${CH}_enable"
+	exit 1
+fi
+
+trap 'exit 0' TERM INT HUP
+
+STARTED="$(date +%s)"
+ZONE=""                 # empty = unknown; see next_zone()
+LAST_PWM=""
+HAD_READ=0              # a successful temperature read has happened at least once
+SETTLED=0               # ticks since the commanded value last changed
+
+while :; do
+	NOW="$(date +%s)"
+
+	# Channel first: with no chip there is nothing this daemon can do, and
+	# limping on would leave the fans wherever they were with no owner. Exit
+	# loudly instead -- Restart=always brings us back, and ExecStopPost hands
+	# the channel to the BIOS in the meantime, which is exactly the specified
+	# "the service cannot run" case. NEVER fall back to another path.
+	CHIP="$(find_chip)" || {
+		log "FATAL: no writable $CHIP_NAME under $HWMON_ROOT -- refusing to write any other chip"
+		exit 1
+	}
+
+	RPM="-"
+	[ -r "$CHIP/fan${CH}_input" ] && read -r RPM < "$CHIP/fan${CH}_input" 2>/dev/null
+	case "$RPM" in ''|*[!0-9]*) RPM="-" ;; esac
+
+	# --- FRESHNESS IS TESTED BEFORE THE MAX, AND THE ORDER IS THE WHOLE
+	# DEFENCE. "No usable temperatures" and "stale data" both mean "I have no
+	# temperature" but command OPPOSITE things -- floor versus maximum. An
+	# implementation that looks for numbers first swallows the stale case
+	# entirely and the fans never roar for a dead feeder.
+	AGE=-1
+	if [ -f "$FEED_STATE" ]; then
+		MTIME="$(stat -c %Y "$FEED_STATE" 2>/dev/null || echo '')"
+		[ -n "$MTIME" ] && AGE=$((NOW - MTIME))
+	fi
+
+	if [ "$AGE" -lt 0 ] || [ "$AGE" -gt "$STALE" ]; then
+		if [ "$HAD_READ" -eq 0 ] && [ "$((NOW - STARTED))" -le "$STALE" ]; then
+			# BOOT GRACE. No data yet, but no evidence of failure either:
+			# absence only becomes failure once the threshold elapses.
+			# Without this every boot spends a feeder cycle at full speed.
+			TARGET="$FLOOR"; PUB_ZONE=0; WHY="grace"; MAXT="-"
+		else
+			# BLIND -> MAXIMUM. Not the floor, not the last-held zone: with
+			# no data the drives may be at 20 C or 50 C, and full cooling is
+			# correct for both. It is also self-reporting -- a stuck fan at
+			# 119 is inaudible for weeks; at 255 it announces itself.
+			TARGET="$PWM_MAX"; PUB_ZONE=3; WHY="blind"; MAXT="-"
+			ZONE=""         # recovery re-enters from below, biased to cooling
+		fi
+	else
+		set -- $(read_temps)
+		ROWS="${1:-0}"; VALID="${2:-0}"; CORRUPT="${3:-0}"; MAXT="${4:--1}"
+
+		if [ "$ROWS" -eq 0 ] || { [ "$VALID" -eq 0 ] && [ "$CORRUPT" -gt 0 ]; }; then
+			# Present but unusable -- truncated, or every row corrupt. That is
+			# NOT "cool", it is "unknown", and unknown is the blind rule.
+			TARGET="$PWM_MAX"; PUB_ZONE=3; WHY="unreadable"; MAXT="-"
+			ZONE=""
+		elif [ "$VALID" -eq 0 ]; then
+			# ALL DRIVES PARKED -> floor, BYPASSING hysteresis. Parking is not
+			# sensor noise, it is a discrete state change: the drives stop
+			# producing heat. Waiting for the 40 C falling threshold would hold
+			# 180 forever, because a parked drive's published value never
+			# updates again -- the exact defect the `-` column exists to fix.
+			# Clearing ZONE also gives re-entry the from-below rule for free.
+			HAD_READ=1
+			TARGET="$FLOOR"; PUB_ZONE=0; WHY="parked"; MAXT="-"
+			ZONE=""
+		elif [ "$CORRUPT" -gt 0 ]; then
+			# MIXED valid+corrupt rows (BUG-010). The old code silently
+			# dropped the corrupt row from MAXT and published "ok" -- if
+			# the corrupt row was the actually-hottest drive, the curve ran
+			# on incomplete data with no escalation. Partial blindness is
+			# still blindness on this script's own rule ("EVERY ERROR
+			# DIRECTION IS UPWARD"): command maximum. Note the second entry
+			# path here: a drive genuinely reporting >TEMP_MAX (99 C, a
+			# real thermal emergency) classifies as corrupt too, and
+			# maximum is exactly right for it.
+			TARGET="$PWM_MAX"; PUB_ZONE=3; WHY="partial-corrupt"; MAXT="-"
+			ZONE=""
+			log "WARNING: $CORRUPT corrupt row(s) alongside $VALID valid -- commanding maximum (partial blindness)"
+		else
+			HAD_READ=1
+			ZONE="$(next_zone "$MAXT")"
+			TARGET="$(zone_pwm "$ZONE")"
+			PUB_ZONE="$ZONE"; WHY="ok"
+		fi
+	fi
+
+	# --- Assert ownership every cycle, never set-and-forget: the BIOS owns
+	# pwm7_enable at boot and an S3 resume can plausibly hand it back (trap 2,
+	# same class as the mpt2sas reset that defeats hd-idle re-parking). A
+	# reverted channel also means the PWM value itself is no longer ours, so
+	# force a rewrite rather than trusting LAST_PWM.
+	MODE=""
+	[ -r "$CHIP/pwm${CH}_enable" ] && read -r MODE < "$CHIP/pwm${CH}_enable" 2>/dev/null
+	if [ "$MODE" != "1" ]; then
+		printf '1\n' > "$CHIP/pwm${CH}_enable" 2>/dev/null || \
+			log "WARNING: could not set pwm${CH}_enable=1"
+		LAST_PWM=""
+	fi
+
+	if [ "$TARGET" != "$LAST_PWM" ]; then
+		if printf '%s\n' "$TARGET" > "$CHIP/pwm$CH" 2>/dev/null; then
+			[ -n "$LAST_PWM" ] && log "pwm$CH $LAST_PWM -> $TARGET (zone ${PUB_ZONE}, $WHY, max=${MAXT})"
+			LAST_PWM="$TARGET"
+			SETTLED=0
+		else
+			log "WARNING: write to $CHIP/pwm$CH failed"
+		fi
+	else
+		SETTLED=$((SETTLED + 1))
+	fi
+
+	# --- Stall: commanded high but the tach is not following. Only evaluated
+	# once the fans have had time to spool up, and only when we are actually
+	# asking for more than the floor.
+	if [ "$TARGET" -ge "$PWM_Z1" ] && [ "$SETTLED" -ge "$STALL_SETTLE_TICKS" ] && \
+	   [ "$RPM" != "-" ] && [ "$RPM" -lt "$STALL_RPM_MIN" ]; then
+		PUB_ZONE=3; WHY="stall"
+	fi
+
+	publish "$PUB_ZONE" "$TARGET" "$RPM" "$MAXT" "$WHY"
+	sleep "$INTERVAL"
+done

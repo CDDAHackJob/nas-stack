@@ -1,0 +1,89 @@
+beadaDRM — BeadaPanel USB Media Display DRM driver
+==================================================
+
+ORIGIN
+------
+Upstream project : https://github.com/JT365/beada   (branch: ub-6.11.0,
+                   commit 9e4d98f1e88cd345a80d5d3ca0625c9e850ae36b)
+Files changed    : beada_drv.c, beada_device.c, beada_device.h (each
+                   carries a dated change notice); every other source
+                   file is upstream's, unchanged. dkms.conf and this
+                   file are local additions.
+Change dates     : 2026-07-14 synchronous-transfer rewrite (items 1-5
+                   below) and the fbdev module parameter; 2026-08-08
+                   short pixel transfers re-tag and resend the frame.
+Derived from     : drivers/gpu/drm/tiny/gm12u320.c (mainline Linux)
+Original author  : Hans de Goede <hdegoede@redhat.com>  (gm12u320)
+BeadaPanel port  : JT365 / NXElec (Weidong Zhou — Panel-Link/Status-Link protocol)
+License          : as upstream ships it. Files carrying an SPDX header
+                   (beada_drv.c, beada_device.c, beada_device.h, from
+                   gm12u320) are GPL-2.0+. The files without one
+                   (panelLinkProtocol.*, statusLinkProtocol.*) are under
+                   the upstream repository's LICENSE, GPL-3.0, copied
+                   here unchanged as COPYING.
+
+This tree is a LOCALLY PATCHED variant. It is not the upstream code and has
+not been submitted upstream.
+
+WHAT WAS CHANGED, AND WHY
+-------------------------
+The ub-6.11.0 branch replaced the older synchronous transmit path (still used
+on the monolithic branches: main, unify-6.1.0, or-6.6.y, and by upstream
+gm12u320) with an asynchronous URB + coherent-DMA double-buffer design. That
+rewrite introduced several defects, present identically on every kernel branch
+(rpi-6.6.y, rpi-6.6.y_5s, kub-6.8.0, ub-6.11.0):
+
+  1. CRASH: beada_transmitter_init() returned PTR_ERR(x) on allocation failure,
+     but usb_alloc_urb(), drmm_kmalloc() and usb_alloc_coherent() all return
+     NULL, not an ERR_PTR. PTR_ERR(NULL) == 0, so an allocation failure was
+     reported to probe() as SUCCESS. Probe then continued with a NULL draw_buf
+     whose iosys_map was never initialised, and the first frame wrote 768,000
+     bytes to address 0 from inside the DRM atomic commit path — oopsing while
+     holding the modeset locks and wedging the machine.
+
+  2. LEAK: nothing ever called usb_kill_urb(), usb_free_urb() or
+     usb_free_coherent(), and beada_stop_fb_update() was an empty stub. Every
+     plug/unplug cycle leaked ~1.46 MB of coherent DMA plus two URBs, steadily
+     fragmenting memory and making (1) progressively more likely.
+
+  3. RACE: trans->state was set to BUSY *after* usb_submit_urb(), so a fast
+     completion callback (softirq) could have its IDLE write clobbered, wedging
+     a transmitter permanently. No lock, atomic or barrier guarded the field.
+
+  4. UB: beada_fb_mark_dirty() read an uninitialised `ret` when no transmitter
+     was idle. HexDump() used overlapping-buffer sprintf() and truncated a
+     64-bit pointer to int.
+
+  5. beada_usb_probe() dereferenced `beada` in its IS_ERR(beada) error path.
+
+FIX APPROACH: rather than repair the async machinery, this patch REMOVES it and
+restores the synchronous usb_bulk_msg() + drmm_kmalloc() design used by upstream
+gm12u320 and by the fork's own older branches. drmm_kmalloc buffers are
+DRM-managed and freed automatically, so there is no teardown path to get wrong.
+The separate tag_buf from the split branches is retained (the monolithic
+branches build the Panel-Link tag inside draw_buf, clobbering the first ~135
+pixels of the frame). Allocation failures now return -ENOMEM; device-reported
+geometry is sanity-checked before any buffer is sized from it.
+
+VERIFIED ON
+-----------
+Debian 12 (bookworm), kernel 6.12.95+deb12-amd64, Intel Alder Lake-S iGPU,
+BeadaPanel 5C (800x480, USB 4e58:1001). 120 probe/disconnect cycles with zero
+kernel warnings and no measurable memory growth.
+
+KNOWN LIMITATIONS (unchanged from upstream)
+-------------------------------------------
+* The USB transfer is synchronous and runs on the DRM commit path. If X adopts
+  the panel as a Reverse PRIME output sink, X's single-threaded main loop blocks
+  on a 768,000-byte full-frame transfer (~19 ms minimum on USB 2.0; 46 MB/s at
+  60 Hz, which exceeds USB 2.0), visibly degrading the primary monitor. This box
+  avoids that with Option "AutoAddGPU" "false" — see
+  /etc/X11/xorg.conf.d/10-no-autoaddgpu.conf. The proper fix is to move the
+  transfer onto a workqueue, as upstream gm12u320 does; not done here.
+* beada_fb_mark_dirty() ignores the damage rectangle and always sends a full
+  frame. Whether Panel-Link supports partial-region updates was not determined.
+* X.org 1.21.1.7 segfaults when a GPU device is hot-removed (NULL deref in
+  xf86ReconfigureLayout). That is an X bug, not a driver bug; AutoAddGPU=false
+  also avoids it.
+* Endpoints are hardcoded (data=1, misc=2). Confirmed correct for the 5C: all
+  four bulk endpoints live on interface 0.

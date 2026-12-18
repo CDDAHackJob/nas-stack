@@ -1,0 +1,13 @@
+# /etc/systemd/system/nas-events-smart.service
+[Unit]
+Description=SMART health-events feeder for the status panel counter (Phase 2)
+# Wall clock must be sane before we stamp any event ts (Clock assumption in
+# the plan -- a pre-sync clock must never land in health-events.log).
+After=time-sync.target
+
+[Service]
+Type=oneshot
+# Read-only + no-wake: only `smartctl -n standby -H -A <dev>` per pool drive
+# (see nas-feed-smart). Never spins up a parked drive. Needs root for
+# smartctl ATA access, same as the zpool feeder.
+ExecStart=/usr/local/bin/nas-feed-smart

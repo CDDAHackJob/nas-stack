@@ -1,0 +1,5 @@
+#!/bin/sh
+# pre-commit -- refuse a commit whose staged tree holds site data, or whose
+# author or committer is not the public identity. Hooks are not cloned:
+# each committing clone runs `git config core.hooksPath hooks` once.
+exec "$(git rev-parse --show-toplevel)/tools/scrub" index

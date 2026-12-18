@@ -1,0 +1,3 @@
+# NAME=value lines filled into the repo's *.in templates by tools/install.
+# Every @NAME@ a template uses must have a line here.
+LAN_ADDR=192.0.2.2

@@ -1,0 +1,1992 @@
+#!/bin/sh
+# nas-backup -- OS backup engine + tier-3/user-data utilities.
+#
+# LIVE: deployed at /usr/local/bin/nas-backup, run nightly by
+# nas-backup.timer (03:30). Spec: /opt/backupservice/BACKUP_PLAN.md.
+# Deploy by atomic rename (install to .new, mv -f), never in place.
+#
+# Mirrors nas-maint's anchored-schedule patterns (see BACKUP_PLAN.md
+# "Command surface and anchor state") scaled down to ONE weekly anchor
+# instead of three. Anchor state is BACKWARD-LOOKING: the state file
+# stores the last-CLOSED anchor + its disposition, never a stored
+# next-anchor date -- next-due is always computed from the calendar, same
+# reasoning as nas-maint (a stored next-anchor date drifts across
+# cadence changes and collides with the corrupt-anchor-reads-as-owed-
+# forever trap).
+#
+# Subcommands: see cmd_help (`nas-backup help`). The scheduled
+# entrypoint is `scheduled-run`, named in the unit's ExecStart; a bare
+# invocation prints help and exits 2.
+#
+# `status` and the scheduled entrypoint share ONE owed-computation
+# (compute_owed) -- nas-maint's own documented deploy defect #3 was
+# `status` re-deriving owed-ness separately from the real decision and
+# drifting out of sync with it; not repeating that here.
+
+set -u
+
+# ---------------------------------------------------------------------
+# Overridable externals -- bare-name defaults, matching nas-maint's own
+# idiom (never hardcode an absolute path -- that is what makes every path
+# here fake-able for testing, per this box's own established convention).
+# ---------------------------------------------------------------------
+RSYNC="${NAS_RSYNC:-rsync}"
+ZFS="${NAS_ZFS:-zfs}"
+ZPOOL="${NAS_ZPOOL:-zpool}"
+AGE="${NAS_AGE:-age}"
+SGDISK="${NAS_SGDISK:-sgdisk}"
+SMARTCTL="${NAS_SMARTCTL:-smartctl}"
+# Verified against the real tier-3 drive 2026-08-04 (an NVMe SSD behind
+# an ASMedia-protocol USB bridge): auto-detect fails outright ("Unknown USB
+# bridge"), and only `-d sntasmedia` on smartmontools >=7.4 gets real data
+# -- `sntjmicron`/`sat`/plain `nvme` all fail, and `sntrealtek` returns a
+# fake all-zero report that LOOKS like success but isn't (wrong bridge
+# protocol). If tier 3's physical drive is ever replaced, re-verify this
+# device type against the new drive before trusting tier3-health's output.
+TIER3_SMART_DEVTYPE="${NAS_TIER3_SMART_DEVTYPE:-sntasmedia}"
+SYSTEMCTL="${NAS_SYSTEMCTL:-systemctl}"
+FLOCK="${NAS_FLOCK:-flock}"
+FINDMNT="${NAS_FINDMNT:-findmnt}"
+STTY="${NAS_STTY:-stty}"
+SANOID="${NAS_SANOID:-sanoid}"
+# Site directory: values that belong to this box, not to the code (the
+# admin login below). Untracked; site.example/ in the repo shows the shape.
+NAS_SITE="${NAS_SITE:-/etc/nas-stack/site}"
+SANOID_CONF="${NAS_SANOID_CONF:-/etc/sanoid/sanoid.conf}"
+DATE_BIN="${NAS_DATE:-date}"
+TIMEDATECTL="${NAS_TIMEDATECTL:-timedatectl}"
+TIMEOUT_BIN="${NAS_TIMEOUT:-timeout}"
+
+POOL="${NAS_POOL:-vault}"
+# Single source of truth for the backup subtree. Named "os-backups", NOT
+# "backups", to keep it unmistakable from vault/users/<name>/backups -- a
+# per-user client-device backup directory that IS exported over SMB, whereas this
+# subtree holds the OS capture and must never be. See SAMBA_PLAN.md sec 4.1.
+BACKUP_DS="${NAS_BACKUP_DS:-$POOL/os-backups}"
+STATE_DIR="${NAS_BACKUP_STATE_DIR:-/var/lib/nas-backup}"
+STATE_FILE="$STATE_DIR/state"
+RUN_LOCK_FILE="$STATE_DIR/.run.lock"
+# Separate from RUN_LOCK_FILE on purpose -- matches nas-maint's own
+# on-disk state design, which explicitly keeps a whole-run flock distinct
+# from a brief per-write flock on its state file (".run.lock" vs
+# ".state.lock"). RUN_LOCK_FILE only ever guards ONE thing (the scheduled
+# entrypoint against itself); it says nothing about an operator running
+# `suspend`/`skip`/`run` at the exact moment that entrypoint is also
+# writing state, e.g. at the end of a successful run -- without this
+# second lock, that's a real read-modify-write race, one side's change
+# silently lost.
+STATE_LOCK_FILE="$STATE_DIR/.state.lock"
+FORCE_FLAG_FILE="$STATE_DIR/.force"
+# Weekly staleness escalation's own diagnostic side file (BACKUP_PLAN.md
+# "Weekly staleness escalation") -- deliberately NOT in STATE_FILE/the
+# anchor state above. state_write() takes fixed positional args and runs
+# inside the anchored scheduler's own locked read-modify-write; a
+# diagnostic field is not worth reopening that signature.
+STALE_CHECK_STATE_FILE="$STATE_DIR/staleness-check"
+
+# Cross-orchestrator mutual exclusion target -- nas-maint's own whole-run
+# flock (BACKUP_PLAN.md item 1). Try-lock ONLY, never wait -- this is a
+# backstop against a previous month's scrub still running long past its
+# normal window, not the primary defense (Friday's own placement already
+# avoids the common-case collision).
+MAINT_RUN_LOCK="${NAS_MAINT_RUN_LOCK:-/var/lib/nas-maint/.run.lock}"
+
+RECOVERY_DIR="${NAS_RECOVERY_DIR:-/recovery}"
+AGE_TIER1_PUB="${NAS_AGE_TIER1_PUB:-/etc/backupservice/age-tier1.pub}"
+AGE_TIER1_KEY="${NAS_AGE_TIER1_KEY:-/etc/backupservice/age-tier1.key}"
+
+# Temp-file cleanup on termination (BUG-061). send_and_encrypt's raw temp
+# is the full UNENCRYPTED zfs send of the OS -- age key included -- sitting
+# beside the final artifact during encryption. Without a trap, a SIGTERM
+# mid-pipeline (TimeoutStartSec overrun is a realistic in-repo killer)
+# orphans a multi-GB plaintext OS image on /recovery that no later run ever
+# matches (PID-embedded names). Callers register their live temps in
+# CLEANUP_TMPS and clear it when done; word-splitting on expansion is
+# deliberate (paths here are all script-generated, no spaces).
+CLEANUP_TMPS=""
+# shellcheck disable=SC2064
+trap 'rm -f $CLEANUP_TMPS' EXIT INT TERM
+
+TIER3_MOUNT="${NAS_TIER3_MOUNT:-/mnt/tier3}"
+# Pool works by name regardless of which /dev/sdX the drive enumerates as
+# on a given plug-in -- no device-path lookup needed for eject.
+TIER3_POOL="${NAS_TIER3_POOL:-portableT3scratch}"
+# udev's label link for the pool's partition; tier3_ensure_imported
+# imports through the device it resolves to.
+TIER3_LINK="${NAS_TIER3_LINK:-/dev/disk/by-label/$TIER3_POOL}"
+EVENTS_LOG="${NAS_EVENTS_LOG:-/var/lib/nas-conky/health-events.log}"
+# `Last Bckup` panel counter (BACKUP_PLAN.md item 6). NOT under STATE_DIR --
+# that dir is this script's own private state; poll.lua reads this one, same
+# tree as maint-scrub. poll.lua cannot `stat`, so this script is the only
+# thing that can turn the artifact's mtime into a number the panel can read.
+BACKUP_LAST_FILE="${NAS_BACKUP_LAST_FILE:-/var/lib/nas-conky/backup-last}"
+
+# Anchor tuning. The anchor is a fixed calendar slot -- every Friday
+# 03:00 local -- and no run ever moves it (BUG-075). LATE: the scheduled
+# run keeps retrying an unmet anchor for this many days after it. EARLY:
+# a run (in practice `run --force`; the timer never runs early) that
+# starts this many days or fewer before the next anchor counts for that
+# anchor, so the scheduled one is not repeated. early + late must stay
+# below the interval, or one run could count for two anchors' windows.
+ANCHOR_DOW=5            # date +%u: 1=Mon .. 7=Sun
+ANCHOR_TIME="03:00:00"
+TOLERANCE_EARLY_DAYS=3
+TOLERANCE_LATE_DAYS=3
+INTERVAL_DAYS=7
+DEFAULT_SUSPEND_HOURS=24
+
+# GFS retention slot counts, os-root (BACKUP_PLAN.md "Vault-side capture").
+GFS_WEEKLY=8
+GFS_MONTHLY=24
+GFS_YEARLY=10
+
+# Mirrors nas-maint's own guard exactly (same check, same 10s timeout,
+# same overridable var names) -- a real gap caught during review: this
+# script does the same calendar-anchored, state-persisting work
+# (compute_owed, suspend/skip/run, the scheduled entrypoint) that
+# nas-maint's own "step 0 declines on an unsynchronized clock" rule
+# (command requirement 0, all four of ITS mutating entry points) exists
+# to protect, but had no equivalent guard anywhere. Never persist a
+# timestamp taken from a clock that hasn't been asserted synchronized --
+# checked at every entry point that can write state, before it does.
+clock_synced() {
+	[ "$($TIMEOUT_BIN 10 "$TIMEDATECTL" show -p NTPSynchronized --value 2>/dev/null)" = "yes" ]
+}
+
+# BUG-072 (sibling of nas-maint's fix): do_scheduled_run's bounded wait
+# for the clock. The Persistent=true boot catch-up fires seconds after
+# boot, ahead of timesyncd's first sync, and an immediate decline spent
+# the only catch-up -- an owed backup slid to the next 03:30. 3600 s
+# covers a router still coming back after a house power cut, and leaves
+# an hour of the unit's TimeoutStartSec=2h for the run itself (a capture
+# takes minutes). Elapsed time is counted in poll steps, never read from
+# the clock being waited on. Type=oneshot, so no watchdog to ping. A bad
+# override falls back to the default rather than looping on a 0 step.
+CLOCK_WAIT_S="${NAS_CLOCK_WAIT:-3600}"
+CLOCK_POLL_S="${NAS_CLOCK_POLL:-10}"
+[ "$CLOCK_WAIT_S" -ge 0 ] 2>/dev/null || CLOCK_WAIT_S=3600
+[ "$CLOCK_POLL_S" -ge 1 ] 2>/dev/null || CLOCK_POLL_S=10
+
+wait_for_clock() {
+	clock_synced && return 0
+	echo "nas-backup: waiting for NTP sync, up to ${CLOCK_WAIT_S}s" >&2
+	waited=0
+	while [ "$waited" -lt "$CLOCK_WAIT_S" ]; do
+		sleep "$CLOCK_POLL_S"
+		waited=$((waited + CLOCK_POLL_S))
+		if clock_synced; then
+			echo "nas-backup: clock NTP-synchronized after ~${waited}s wait" >&2
+			return 0
+		fi
+	done
+	return 1
+}
+
+# Strip leading zeros from an all-digit string. `dash` reads a leading zero
+# as OCTAL inside $(( )), which breaks in both directions and neither is
+# caught by an ''|*[!0-9]*) guard: `08`/`09` are invalid octal and abort with
+# "Illegal number", while `010`/`020` are perfectly valid octal and evaluate
+# to 8 and 16 -- a silently WRONG answer that still prints a confident
+# confirmation. Measured on this script before the fix: `suspend 010` granted
+# 8 h. Same helper, same name, as nas-maint's; duplicated rather than
+# shared, since two `sh` scripts cannot share a function without one
+# executing the other.
+# Caller must have already established the string is all digits -- this only
+# normalises, it does not validate.
+strip_lz() {
+	v="$1"
+	lead="${v%%[!0]*}"
+	v="${v#"$lead"}"
+	[ -z "$v" ] && v=0
+	printf '%s' "$v"
+}
+
+# ---------------------------------------------------------------------
+# State: single structured key=value file + flock on every mutation,
+# atomic mv -f swap -- matches nas-maint's own on-disk state convention
+# (a multi-key update needs a consistent snapshot, not per-key writes).
+# ---------------------------------------------------------------------
+
+state_read() {
+	ST_ANCHOR_CLOSED_TS=0
+	ST_DISPOSITION=seeded
+	ST_SUSPEND_UNTIL=0
+	[ -f "$STATE_FILE" ] || return 0
+	while IFS='=' read -r k v; do
+		case "$k" in
+			anchor_closed_ts) ST_ANCHOR_CLOSED_TS="$v" ;;
+			anchor_disposition) ST_DISPOSITION="$v" ;;
+			suspend_until_ts) ST_SUSPEND_UNTIL="$v" ;;
+		esac
+	done < "$STATE_FILE"
+
+	# Validity guard -- a non-numeric stored value (disk corruption, a
+	# hand-edit, anything) breaks every downstream numeric comparison and
+	# add_days_calendar call with a raw shell error instead of a clean
+	# failure. Reject and fall back to the safe default rather than trust
+	# the file blindly.
+	#
+	# NOT actually mirroring an existing nas-maint state-validation rule
+	# -- an earlier version of this comment claimed it was, unverified.
+	# Checked directly against nas-maint's real source before writing
+	# this correction: its own state read (load_state_fresh/get_key/
+	# guard_backward) has no equivalent numeric guard at all.
+	# guard_backward()'s `[ "$val" -gt ... ]` is itself unguarded against
+	# non-numeric input (confirmed directly: `[ "garbage" -gt "123" ]`
+	# errors "Illegal number" under dash), and suspend_until fields get
+	# zero validation, not even that. The ONLY `[!0-9]*` pattern anywhere
+	# in nas-maint validates a CLI argument (`suspend <hours>`), not a
+	# stored state value -- a different problem entirely. This guard is a
+	# genuine improvement nas-backup adds on its own merits, not a
+	# faithful mirror of a nas-maint precedent that turns out not to
+	# exist in that form.
+	#
+	# UPDATE 2026-08-04: nas-maint has since grown that guard, so the
+	# precedent now exists -- but it is NOT this shape. Its review found
+	# `''|*[!0-9]*)` alone leaks three ways under dash: a leading zero is
+	# octal in $(( )), `[!0-9-]` lets a misplaced `-` through, and an
+	# all-digit value can still overflow int64. Where THESE TWO fields
+	# stand, measured rather than assumed:
+	#   - octal: NOT reachable. Neither field ever reaches $(( )) -- they
+	#     are only test-compared (`-eq 0`, `-gt "$now"`) and handed to
+	#     `date -d "@$ts"`, all of which parse base 10. Recheck this the
+	#     moment either value gains an arithmetic consumer.
+	#   - misplaced `-`: NOT reachable. Unlike nas-maint (which stores -1
+	#     as a real anchor value) this guard rejects every `-`, and 0 is the
+	#     only sentinel.
+	#   - int64 overflow: WAS reachable, CLOSED below. A 20-digit
+	#     anchor_closed_ts passed this guard and then errored at
+	#     compute_owed's `[ ... -eq 0 ]` (measured: `[: Illegal number`,
+	#     plus `date: invalid date` from cmd_status) -- an all-digit string
+	#     can still be wider than the shell's int64. Length-checked after
+	#     the case below, the same way nas-maint's guard_numeric() does.
+	#     Leading zeros are stripped first so a zero-padded small number is
+	#     not rejected on its padding.
+	# Direction still matters: 0 means "never closed" /
+	# "not suspended" -- the same posture a fresh, never-seeded state
+	# already has, which pushes compute_owed toward attempting a backup
+	# sooner, not toward reading falsely healthy.
+	case "$ST_ANCHOR_CLOSED_TS" in
+		''|*[!0-9]*) ST_ANCHOR_CLOSED_TS=0 ;;
+		*)
+			ST_ANCHOR_CLOSED_TS="$(strip_lz "$ST_ANCHOR_CLOSED_TS")"
+			[ "${#ST_ANCHOR_CLOSED_TS}" -gt 18 ] && ST_ANCHOR_CLOSED_TS=0
+			;;
+	esac
+	case "$ST_SUSPEND_UNTIL" in
+		''|*[!0-9]*) ST_SUSPEND_UNTIL=0 ;;
+		*)
+			ST_SUSPEND_UNTIL="$(strip_lz "$ST_SUSPEND_UNTIL")"
+			[ "${#ST_SUSPEND_UNTIL}" -gt 18 ] && ST_SUSPEND_UNTIL=0
+			;;
+	esac
+	# `[ ... ] && x=0` above is the LAST command in each branch, so its exit
+	# status is state_read's when the length test is false. Return 0
+	# explicitly -- a caller adding `state_read || die` later would otherwise
+	# see a spurious failure on a perfectly valid short timestamp.
+	return 0
+}
+
+state_write() {
+	# Args: anchor_closed_ts disposition suspend_until_ts
+	mkdir -p "$STATE_DIR"
+	tmp="$STATE_FILE.$$.tmp"
+	{
+		printf 'version=1\n'
+		printf 'anchor_closed_ts=%s\n' "$1"
+		printf 'anchor_disposition=%s\n' "$2"
+		printf 'suspend_until_ts=%s\n' "$3"
+	} > "$tmp"
+	mv -f "$tmp" "$STATE_FILE"
+}
+
+# Brief per-write lock around a read-modify-write critical section --
+# distinct from RUN_LOCK_FILE (see STATE_LOCK_FILE's own comment above).
+# BLOCKING on purpose (no -n): this is a short, low-contention lock, not
+# the cross-orchestrator ones, which must never wait. Fixed fd 7, distinct
+# from 8/9 already used for MAINT_RUN_LOCK/RUN_LOCK_FILE.
+state_lock_acquire() {
+	mkdir -p "$STATE_DIR"
+	exec 7>"$STATE_LOCK_FILE"
+	"$FLOCK" 7
+}
+
+state_lock_release() {
+	"$FLOCK" -u 7
+	exec 7>&-
+}
+
+# Epoch of the anchor slot (ANCHOR_DOW at ANCHOR_TIME, local) at or
+# before epoch $1. Prints nothing and returns 1 when `date` cannot place
+# $1 (an out-of-range stored value); callers treat that as corrupt.
+# Wall-clock arithmetic through `date`, never N*86400, so a DST change
+# between $1 and the anchor cannot shift the result off 03:00.
+anchor_at_or_before() {
+	ts="$1"
+	dow=$("$DATE_BIN" -d "@$ts" +%u 2>/dev/null) || return 1
+	base=$("$DATE_BIN" -d "@$ts" +%Y-%m-%d 2>/dev/null) || return 1
+	back=$(( (dow - ANCHOR_DOW + 7) % 7 ))
+	a=$("$DATE_BIN" -d "-$back days $base $ANCHOR_TIME" +%s 2>/dev/null) \
+		|| return 1
+	# Same weekday as the anchor but earlier than ANCHOR_TIME (a Friday
+	# 01:00): today's slot is still ahead, so the one at-or-before is a
+	# week back.
+	if [ "$a" -gt "$ts" ]; then
+		a=$(add_days_calendar "$a" "-$INTERVAL_DAYS") || return 1
+	fi
+	echo "$a"
+}
+
+# Calendar-aware (DST-correct) day addition -- args: epoch, signed day
+# count (e.g. 7 or -1). NOT the same as epoch + N*86400: that raw
+# arithmetic drifts by the DST offset whenever a spring-forward/fall-back
+# transition falls within the span, since epoch seconds are UTC-based and
+# don't know about wall-clock time at all. Verified directly across a
+# 2026 spring-forward transition: raw arithmetic landed on
+# 04:00 local, calendar arithmetic correctly stayed at 03:00 local, a real
+# 3600s difference, not a rounding nicety.
+#
+# The offset MUST come before the date/time string, not after -- GNU
+# date's parser misreads a trailing "+N days" appended after a full
+# HH:MM:SS time (confirmed: "2026-03-03 03:00:00 +7 days" silently
+# computes something else entirely, no error, wrong by hours). Ordering
+# the offset first ("+7 days 2026-03-03 03:00:00") is the form verified
+# correct above.
+add_days_calendar() {
+	ts="$1"; days="$2"
+	base=$("$DATE_BIN" -d "@$ts" '+%Y-%m-%d %H:%M:%S')
+	"$DATE_BIN" -d "$days days $base" +%s
+}
+
+# Single source of truth for the schedule -- `status`, `skip`, `run
+# --force` and the scheduled entrypoint all call this (see header).
+# Sets:
+#   CUR_ANCHOR_TS   the anchor slot at or before now
+#   NEXT_ANCHOR_TS  the slot after it
+#   ST_ANCHOR_CLOSED_TS  the stored last-closed anchor, normalized to its
+#                   slot (in memory only; ANCHOR_CORRUPT=1 if unusable)
+#   OWED            1 when the scheduled run should capture now
+#   NEXT_DUE_TS     the next anchor still needing a run, for display
+#   RUN_COVERS_TS   the anchor a capture starting now would close, or 0
+#                   for an extra backup that closes none
+#
+# The anchors are calendar slots. The state file records WHICH slot was
+# last closed, never when the run finished, so a forced run can never
+# move the weekly day (BUG-075). A run closes:
+#   - the current slot, if it is unclosed and inside its late window;
+#   - else the next slot, if the run starts inside that slot's early
+#     window (TOLERANCE_EARLY_DAYS before it) -- fulfilled early, and the
+#     scheduled run on that day then has nothing owed;
+#   - else nothing: an extra backup, schedule unchanged.
+# A slot whose late window passed unclosed is missed, never queued; the
+# next slot is simply due (no backlog, same as nas-maint).
+compute_owed() {
+	state_read
+	now=$("$DATE_BIN" +%s)
+	ANCHOR_CORRUPT=0
+	CUR_ANCHOR_TS=$(anchor_at_or_before "$now")
+	NEXT_ANCHOR_TS=$(add_days_calendar "$CUR_ANCHOR_TS" "$INTERVAL_DAYS")
+	next_early=$(add_days_calendar "$NEXT_ANCHOR_TS" "-$TOLERANCE_EARLY_DAYS")
+	cur_late=$(add_days_calendar "$CUR_ANCHOR_TS" "$TOLERANCE_LATE_DAYS")
+
+	if [ "$ST_ANCHOR_CLOSED_TS" -eq 0 ]; then
+		# Never seeded. Nothing is owed until a first `run --force`
+		# (BACKUP_PLAN.md: the first capture is operator-started). That
+		# run seeds the current slot -- or the next one, inside its early
+		# window -- so the schedule starts from there.
+		OWED=0
+		if [ "$CUR_ANCHOR_TS" -eq "$now" ]; then
+			NEXT_DUE_TS=$CUR_ANCHOR_TS
+		else
+			NEXT_DUE_TS=$NEXT_ANCHOR_TS
+		fi
+		if [ "$now" -ge "$next_early" ]; then
+			RUN_COVERS_TS=$NEXT_ANCHOR_TS
+		else
+			RUN_COVERS_TS=$CUR_ANCHOR_TS
+		fi
+		return 0
+	fi
+
+	# Normalize to the slot. A value written before BUG-075 is a run's
+	# finish time; mapping it to the slot at or before it credits that
+	# run with no more than it was credited for then. A slot written by
+	# this code maps to itself. Anything beyond the next slot was never
+	# written by this code (skip and early runs close at most the next
+	# one): it reads as corrupt, and corrupt resolves toward running a
+	# backup -- treated as closed one slot before the current one, so the
+	# current slot is owed if still inside its late window.
+	closed=$(anchor_at_or_before "$ST_ANCHOR_CLOSED_TS") || closed=""
+	if [ -z "$closed" ] || [ "$closed" -gt "$NEXT_ANCHOR_TS" ]; then
+		ANCHOR_CORRUPT=1
+		closed=$(add_days_calendar "$CUR_ANCHOR_TS" "-$INTERVAL_DAYS")
+	fi
+	ST_ANCHOR_CLOSED_TS=$closed
+
+	OWED=0
+	if [ "$closed" -lt "$CUR_ANCHOR_TS" ] && [ "$now" -le "$cur_late" ]; then
+		OWED=1
+		NEXT_DUE_TS=$CUR_ANCHOR_TS
+		RUN_COVERS_TS=$CUR_ANCHOR_TS
+	elif [ "$closed" -ge "$NEXT_ANCHOR_TS" ]; then
+		# Next slot already closed early (or skipped).
+		NEXT_DUE_TS=$(add_days_calendar "$NEXT_ANCHOR_TS" "$INTERVAL_DAYS")
+		RUN_COVERS_TS=0
+	else
+		NEXT_DUE_TS=$NEXT_ANCHOR_TS
+		if [ "$now" -ge "$next_early" ]; then
+			RUN_COVERS_TS=$NEXT_ANCHOR_TS
+		else
+			RUN_COVERS_TS=0
+		fi
+	fi
+
+	if [ "$ST_SUSPEND_UNTIL" -gt "$now" ]; then
+		OWED=0
+	fi
+	return 0
+}
+
+# ---------------------------------------------------------------------
+# help / status
+# ---------------------------------------------------------------------
+
+cmd_help() {
+	cat <<'EOF'
+nas-backup -- OS backup + tier-3 utilities
+
+Root is required for every command except `help` and `status`.
+
+Scheduled OS-backup engine (weekly, Friday 03:00, anchored):
+  status              next-due date, last-closed anchor, suspend/skip state,
+                      and whether a run is currently owed
+  run                 clear any active suspend, queue for the next Friday window
+  run --force         start a run right now, out of cycle. It never moves
+                      the Friday anchor: from 3 days before a Friday it
+                      counts for that Friday (no second run that day);
+                      earlier, it is an extra backup. `status` shows which.
+  suspend [duration]  soft-defer, default 24h. Duration is a plain number of
+                      hours, or Nh / Nd. A duration at or above the 7-day
+                      interval is CAPPED to 167h with a warning, not rejected.
+  skip                close this week's cycle unrun, target next Friday
+
+  run, suspend and skip all refuse while the clock is not NTP-synchronized:
+  they record state, and a timestamp written from a bad clock outlives the
+  outage that produced it.
+
+Tier-3 portable rescue SSD (stateless, on-demand, run on the live box):
+  tier3-sync          sync current onto the tier-3 drive (NOT baseline --
+                      see "off-box copy of the tier1 key" / manual
+                      baseline-to-tier3 command in BACKUP_PLAN.md);
+                      imports the drive's pool first if needed
+  tier3-health        SMART-based physical health report; imports the
+                      drive's pool first if needed
+  tier3-eject         find by pool name and safely disconnect (export)
+
+Restore from any vault snapshot (stateless, operator-run -- works on this
+script's own os-root/baseline AND Samba's own vault/public, vault/users/*
+datasets alike):
+  restore-list <dataset>
+                      list available snapshots for a dataset, newest first
+  restore-file <dataset> <snapshot-tag> <relative-path> [--dest <path> | --in-place]
+                      copy a file or directory out of a snapshot. Default
+                      destination is /root/restored/<dataset>/<path> --
+                      never overwrites the live file unless --in-place is
+                      given explicitly.
+
+Internal (invoked by systemd, not intended for manual use):
+  scheduled-run       ExecStart entrypoint: decides for itself what is owed.
+                      Does nothing on most days -- use `run --force` to start
+                      a capture deliberately.
+  snapshot-hook       ExecStopPost hook: runs the vault snapshot policy
+                      (`sanoid --cron`) plus the weekly staleness escalation.
+                      Always exits 0; failures go to health-events.log. See
+                      BACKUP_PLAN.md "Weekly staleness escalation".
+
+  help, -h, --help    this message
+
+No arguments prints this message and exits 2 -- the scheduled run has its
+own verb above, so no bare invocation ever starts a backup.
+EOF
+}
+
+cmd_status() {
+	compute_owed
+	now=$("$DATE_BIN" +%s)
+
+	if [ "$ST_ANCHOR_CLOSED_TS" -eq 0 ]; then
+		closed_str="never"
+	elif [ "$ANCHOR_CORRUPT" -eq 1 ]; then
+		closed_str="unreadable in the state file -- treated as $("$DATE_BIN" -d "@$ST_ANCHOR_CLOSED_TS" '+%Y-%m-%d')"
+	else
+		closed_str=$("$DATE_BIN" -d "@$ST_ANCHOR_CLOSED_TS" '+%Y-%m-%d')
+	fi
+
+	if [ "$ST_SUSPEND_UNTIL" -gt "$now" ]; then
+		susp="suspended until $("$DATE_BIN" -d "@$ST_SUSPEND_UNTIL" '+%Y-%m-%d %H:%M')"
+	else
+		susp="not suspended"
+	fi
+
+	printf 'next-due            : %s\n' "$("$DATE_BIN" -d "@$NEXT_DUE_TS" '+%Y-%m-%d %H:%M')"
+	printf 'last-closed anchor  : %s (%s)\n' "$closed_str" "$ST_DISPOSITION"
+	printf 'status              : %s\n' "$susp"
+	if [ "$OWED" -eq 1 ]; then
+		printf 'owed                : yes (next scheduled window will run it)\n'
+	else
+		printf 'owed                : no\n'
+	fi
+	printf 'run --force now     : %s\n' "$(force_coverage_text)"
+}
+
+# One line on what a capture started now would do to the schedule --
+# shared by `status` and `run --force` so they cannot disagree. Call
+# after compute_owed.
+force_coverage_text() {
+	if [ "$RUN_COVERS_TS" -ne 0 ]; then
+		printf 'counts for the %s anchor' \
+			"$("$DATE_BIN" -d "@$RUN_COVERS_TS" '+%a %Y-%m-%d')"
+	else
+		printf 'extra backup; the %s run still happens' \
+			"$("$DATE_BIN" -d "@$NEXT_DUE_TS" '+%a %Y-%m-%d')"
+	fi
+}
+
+# ---------------------------------------------------------------------
+# run / run --force / suspend / skip
+# ---------------------------------------------------------------------
+
+cmd_run() {
+	# Bare form: clear any active suspend so the natural next Friday
+	# window isn't blocked. A prior `skip` already advanced
+	# anchor_closed_ts forward on its own -- nothing more to clear there.
+	#
+	# Requirement 0, mirroring nas-maint's own cmd_run: clock first,
+	# before anything that could write state. Nothing takes effect on
+	# failure.
+	if ! clock_synced; then
+		echo "nas-backup run: clock is not NTP-synchronized; refusing to record state" >&2
+		exit 1
+	fi
+
+	state_lock_acquire
+	state_read
+	state_write "$ST_ANCHOR_CLOSED_TS" "$ST_DISPOSITION" 0
+	state_lock_release
+	echo "cleared any active suspend; next scheduled window will run normally"
+}
+
+parse_duration_hours() {
+	# Two real bugs caught here during review, both from doing shell
+	# arithmetic on the day-count before checking it's actually numeric:
+	# a bare "d" (nothing before the suffix) makes `$(( * 24 ))` a raw
+	# arithmetic SYNTAX error that crashes the whole script (exit 2, not
+	# a clean message) -- confirmed directly with dash. An alpha prefix
+	# like "abcd" doesn't crash: shell arithmetic treats a bare identifier
+	# as an (unset) variable reference, which evaluates to 0 -- so garbage
+	# input silently became a valid-looking "0" instead of getting
+	# rejected, sailing straight past cmd_suspend's own numeric guard
+	# (0 is a clean digit string) and "succeeding" as a no-op suspend.
+	# Fixed by validating before arithmetic: a non-clean-integer day count
+	# is passed through UNCHANGED instead, so cmd_suspend's existing
+	# validity guard rejects it the same way it already rejects any other
+	# malformed duration -- one guard, not two parallel ones.
+	#
+	# A THIRD bug, same family, fixed 2026-08-04: validating "is it digits"
+	# does not stop dash reading a LEADING ZERO as octal in the multiply
+	# below. `010d` computed 192 h instead of 240, and `08d`/`09d` aborted
+	# with "Illegal number" -- both measured here, not inferred. strip_lz()
+	# runs after the digit check and before any arithmetic. The `*h` and
+	# bare branches do no arithmetic here, so they normalise in cmd_suspend
+	# instead, immediately after ITS digit check -- one normalisation per
+	# arithmetic site, never a value normalised twice or arithmetic reached
+	# by a path that skipped it.
+	v="$1"
+	case "$v" in
+		*h) echo "${v%h}" ;;
+		*d)
+			n="${v%d}"
+			case "$n" in
+				''|*[!0-9]*) echo "$v" ;;
+				*) n="$(strip_lz "$n")"; echo $(( n * 24 )) ;;
+			esac
+			;;
+		*) echo "$v" ;;
+	esac
+}
+
+cmd_suspend() {
+	dur="${1:-${DEFAULT_SUSPEND_HOURS}h}"
+	hours=$(parse_duration_hours "$dur")
+
+	# parse_duration_hours doesn't validate -- garbage in (e.g. `suspend
+	# abc`) comes back out unchanged, and the arithmetic below would then
+	# fail with a raw, confusing shell error instead of a clean message.
+	# POSIX-safe non-negative-integer check: reject empty and anything
+	# containing a non-digit (covers "abc", "12abc", "-5", "").
+	case "$hours" in
+		''|*[!0-9]*)
+			echo "nas-backup suspend: invalid duration '$dur' -- use a plain number of hours, or Nh / Nd" >&2
+			exit 2
+			;;
+	esac
+	# Digits alone are not enough -- see strip_lz(). `suspend 010` and
+	# `suspend 010h` both reach here as "010" and granted 8 h, not 10, with
+	# a confident "suspended until ..." line; `08h`/`09h` aborted outright in
+	# until_ts's $(( )). Normalise once, here, before ANY arithmetic below.
+	hours="$(strip_lz "$hours")"
+	# An all-digit value can still be wider than the shell's int64, which
+	# fails the same way (`[ 99999999999999999999 -ge 5 ]` -> Illegal
+	# number). 18 digits is inside int64 and far beyond any real duration.
+	if [ "${#hours}" -gt 18 ]; then
+		echo "nas-backup suspend: invalid duration '$dur' -- value out of range" >&2
+		exit 2
+	fi
+
+	max_hours=$(( INTERVAL_DAYS * 24 - 1 ))
+	if [ "$hours" -ge "$max_hours" ]; then
+		echo "nas-backup: suspend duration must be strictly below the ${INTERVAL_DAYS}-day interval (max ${max_hours}h) -- capping" >&2
+		hours="$max_hours"
+	fi
+
+	# Requirement 0, mirroring nas-maint's own cmd_suspend: clock before
+	# bootstrap, before anything that could write state. Nothing took
+	# effect; no state file may be touched.
+	if ! clock_synced; then
+		echo "nas-backup suspend: clock is not NTP-synchronized; refusing to record state" >&2
+		exit 1
+	fi
+
+	state_lock_acquire
+	state_read
+	now=$("$DATE_BIN" +%s)
+	until_ts=$((now + hours * 3600))
+	state_write "$ST_ANCHOR_CLOSED_TS" "$ST_DISPOSITION" "$until_ts"
+	state_lock_release
+	printf 'suspended until %s\n' "$("$DATE_BIN" -d "@$until_ts" '+%Y-%m-%d %H:%M')"
+}
+
+cmd_skip() {
+	# Requirement 0, mirroring nas-maint's own cmd_skip: clock first,
+	# then bootstrap, then mutate. Nothing took effect on failure.
+	if ! clock_synced; then
+		echo "nas-backup skip: clock is not NTP-synchronized; refusing to record state" >&2
+		exit 1
+	fi
+
+	state_lock_acquire
+	compute_owed
+	# $NEXT_DUE_TS is the slot still needing a run: the owed current one,
+	# or the next one. Closing it as skipped is "skip this cycle". When the
+	# next slot is already closed (fulfilled early, or skipped already),
+	# skipping again would close a slot two ahead, which compute_owed's
+	# corrupt guard rightly rejects -- refuse instead.
+	if [ "$ST_ANCHOR_CLOSED_TS" -ge "$NEXT_ANCHOR_TS" ]; then
+		state_lock_release
+		echo "nas-backup skip: the $("$DATE_BIN" -d "@$NEXT_ANCHOR_TS" '+%Y-%m-%d') anchor is already closed ($ST_DISPOSITION); nothing to skip before $("$DATE_BIN" -d "@$NEXT_DUE_TS" '+%Y-%m-%d')" >&2
+		exit 1
+	fi
+	state_write "$NEXT_DUE_TS" "skipped" 0
+	state_lock_release
+	# RE-COMPUTE before reporting: $NEXT_DUE_TS above is the slot this
+	# command just CLOSED, so printing it would name the very cycle being
+	# skipped. compute_owed is the single source of truth `status` also
+	# uses, so the two cannot drift apart.
+	compute_owed
+	printf 'skipped -- next due %s\n' "$("$DATE_BIN" -d "@$NEXT_DUE_TS" '+%Y-%m-%d %H:%M')"
+}
+
+# ---------------------------------------------------------------------
+# Scheduled entrypoint (no-args invocation, called by nas-backup.service)
+# ---------------------------------------------------------------------
+
+do_scheduled_run() {
+	# Requirement 0, mirroring nas-maint's own service_main: clock
+	# checked first, before anything else -- including consuming the
+	# one-shot force flag below. On failure: exit 0, touch nothing,
+	# leave the force flag in place so a genuine `run --force` retry
+	# isn't silently lost to a bad clock reading. Waits for the clock first
+	# (BUG-072) and holds no lock while waiting -- both locks are taken far
+	# below, only once something is owed.
+	if ! wait_for_clock; then
+		echo "nas-backup: declined, clock not NTP-synchronized after ${CLOCK_WAIT_S}s wait" >&2
+		exit 0
+	fi
+
+	# Fires nightly (see nas-backup.timer) so a missed/failed attempt
+	# gets a real retry within the tolerance window -- matches
+	# nas-maint's own "step 0 exits immediately when nothing's owed"
+	# shape. compute_owed FIRST, cheap date arithmetic, no lock needed;
+	# only acquire the locks if something's actually due. Checking the
+	# locks before the owed-check (an earlier version of this function did
+	# that) would mean every single night this tries to flock
+	# nas-maint's lock file regardless of whether anything was owed,
+	# and on a night nas-maint is genuinely busy (a multi-day scrub) it
+	# would log a "deferring to next window" line that's misleading when
+	# nothing was actually due that night at all.
+	# One-shot force flag: `run --force` drops this file before calling
+	# `systemctl start`. Without checking it, do_scheduled_run always
+	# re-evaluates compute_owed regardless of how it was invoked -- a real
+	# bug caught during review, since it meant `run --force` silently did
+	# nothing whenever the anchor genuinely wasn't due, exactly the case
+	# the feature exists for. Force bypasses the CALENDAR check only; the
+	# lock acquisition right below still applies normally either way --
+	# force never bypasses the nas-maint safety check.
+	# READ the flag here; CONSUME it only after both locks are held. Deleting
+	# it up front meant a lost lock race silently dropped the operator's
+	# explicit force request with only a generic "already in progress"
+	# message (BUG-025). Left in place on a lock loss, the next invocation
+	# honors it instead.
+	#
+	# Expiry (BUG-060): the flag means "run NOW" -- it is written immediately
+	# before a `systemctl start` that consumes it within seconds. If that
+	# start failed (unit not installed, masked, transient), the flag used to
+	# sit with no timestamp until the 03:00 timer ran a full forced backup
+	# nobody asked for that night. Older than an hour = stale: discard with
+	# a message, never honor.
+	forced=0
+	if [ -f "$FORCE_FLAG_FILE" ]; then
+		flag_age=$(( $("$DATE_BIN" +%s) - $(stat -c %Y "$FORCE_FLAG_FILE" 2>/dev/null || echo 0) ))
+		if [ "$flag_age" -gt 3600 ]; then
+			echo "nas-backup: discarding stale force flag (${flag_age}s old; force means now, not later)" >&2
+			rm -f "$FORCE_FLAG_FILE"
+		else
+			forced=1
+		fi
+	fi
+
+	compute_owed
+	if [ "$OWED" -ne 1 ] && [ "$forced" -ne 1 ]; then
+		exit 0
+	fi
+
+	mkdir -p "$STATE_DIR"
+
+	exec 9>"$RUN_LOCK_FILE"
+	if ! "$FLOCK" -n 9; then
+		if [ "$forced" -eq 1 ]; then
+			echo "nas-backup: another run already in progress; force request kept, next invocation honors it" >&2
+		else
+			echo "nas-backup: another run already in progress, exiting" >&2
+		fi
+		exit 0
+	fi
+
+	# A failed exec-redirection is fatal in non-interactive dash: if
+	# nas-maint's state dir doesn't exist, the nightly run would die here
+	# with no message at all (BUG-064a). Ensure the parent exists first.
+	mkdir -p "$(dirname "$MAINT_RUN_LOCK")"
+	exec 8>"$MAINT_RUN_LOCK"
+	if ! "$FLOCK" -n 8; then
+		if [ "$forced" -eq 1 ]; then
+			echo "nas-backup: nas-maint run in progress; force request kept, next invocation honors it" >&2
+		else
+			echo "nas-backup: nas-maint run in progress, deferring to next window" >&2
+		fi
+		exit 0
+	fi
+
+	# Both locks held -- NOW consume the flag.
+	[ "$forced" -eq 1 ] && rm -f "$FORCE_FLAG_FILE"
+
+	# SIGKILL/OOM orphan sweep (the EXIT/TERM trap can't catch those):
+	# day-old temps from a killed prior run are dead weight -- and the
+	# .raw.tmp ones are plaintext OS images. Locks held, so nothing here
+	# can race a live run's own temps; the -mmin guard is belt-and-braces.
+	find "$RECOVERY_DIR" \( -name '*.raw.tmp' -o -name '*.zfssend.age.*.tmp' \
+		-o -name '.partition-table.sgdisk.*.tmp' \) -mmin +120 -delete 2>/dev/null
+
+	# No registered feeder, no heartbeat -- deliberate call: a weekly job's
+	# single missed/failed week greying the WHOLE panel (registration's
+	# "obliges a heartbeat" consequence) is a heavier reaction than a
+	# transient failure warrants, the same alarm-fatigue reasoning that
+	# already keeps nas-fanctl and tier3-health unregistered. On core
+	# failure this writes a plain severity-1 edge-log line instead --
+	# visible, not alarming.
+	# The slot this run closes is decided at its START (compute_owed above),
+	# not at completion, so a run crossing 03:00 Friday cannot misfile
+	# which slot it satisfied -- same rule as nas-maint's
+	# mark_task_result.
+	covers=$RUN_COVERS_TS
+	if do_capture_and_derive; then
+		state_lock_acquire
+		# Fresh read under the lock, through compute_owed so a stored value
+		# it judges corrupt reads as the substitute it uses, not as itself
+		# (a corrupt far-future value compared raw would block this write
+		# forever and leave every night owed). It overwrites RUN_COVERS_TS;
+		# $covers above keeps the start-of-run answer.
+		compute_owed
+		if [ "$covers" -ne 0 ] && [ "$covers" -gt "$ST_ANCHOR_CLOSED_TS" ]; then
+			state_write "$covers" "satisfied" 0
+			echo "nas-backup: capture done; closed the $("$DATE_BIN" -d "@$covers" '+%Y-%m-%d') anchor"
+		else
+			# Extra backup (or a skip landed on this slot mid-run): the
+			# schedule stays as it was. Never move the anchor backward.
+			echo "nas-backup: capture done; extra backup, schedule unchanged"
+		fi
+		state_lock_release
+		do_auxiliary_steps
+	else
+		echo "nas-backup: scheduled run failed, anchor stays owed" >&2
+		emit_health_event "backup" 1 "nas-backup: scheduled run failed (core capture/derive step)"
+		exit 1
+	fi
+}
+
+# Args: snapshot final_path age_args...
+# Splits "zfs send | age -o file" into two explicitly-checked steps instead
+# of one pipe -- a real, severe bug caught and fixed during review, present
+# at all three call sites this replaces (do_capture_and_derive's current
+# derive, verify_and_repair_baseline's repair, cmd_tier3_sync). In a pipe,
+# `age -o file` still exits 0 -- encrypting zero bytes is legal input --
+# even when the zfs send upstream of it failed and produced no stdin at
+# all, so `pipe || return 1` (which only sees the pipe's LAST command's
+# exit status) silently missed a real zfs send failure. Concretely: a
+# missing/renamed snapshot, a permissions problem, or a degraded pool would
+# make zfs send fail, age would still happily encrypt zero bytes and exit
+# 0, and the subsequent `mv -f` would overwrite the last-known-good backup
+# file with a worthless empty-plaintext one -- silently, no error anywhere,
+# and (at the do_capture_and_derive call site specifically) the anchor
+# would still be marked "satisfied" for a week that actually produced
+# nothing. Verified directly: a failing zfs send piped through
+# `age -o file` produced exit 0 and clobbered real file content in a
+# throwaway test. Two sequential, individually-checked steps instead --
+# costs one extra temp file's worth of disk headroom at the target
+# location during the operation, a correctness trade worth making.
+send_and_encrypt() {
+	snap="$1"; final="$2"; shift 2
+	raw="$final.$$.raw.tmp"
+	enc="$final.$$.tmp"
+	CLEANUP_TMPS="$raw $enc"
+	"$ZFS" send -c "$snap" > "$raw" || { rm -f "$raw"; CLEANUP_TMPS=""; return 1; }
+	"$AGE" "$@" -o "$enc" < "$raw"
+	status=$?
+	rm -f "$raw"
+	if [ "$status" -ne 0 ]; then
+		rm -f "$enc"
+		CLEANUP_TMPS=""
+		return 1
+	fi
+	mv -f "$enc" "$final"
+	status=$?
+	CLEANUP_TMPS=""
+	return $status
+}
+
+# `Last Bckup` panel counter's writer (BACKUP_PLAN.md item 6, "DELIVERY
+# MECHANISM"). Publishes stat -c %Y of the artifact itself -- NEVER
+# `date +%s` -- so the number is byte-identical to what an external
+# observer would read, not this script's own self-report. Called only
+# from do_capture_and_derive's own return 0 (below), after every core
+# step has already succeeded, so a run that fails any core step never
+# reaches here and the counter correctly keeps ageing. Always returns 0:
+# a publish failure doesn't mean the week's backup failed, it means the
+# NEXT thing after a successful backup failed -- reported, not fatal,
+# same non-blocking treatment do_auxiliary_steps gets.
+publish_backup_last() {
+	artifact="$RECOVERY_DIR/current/os-current.zfssend.age"
+	backup_ts=$(stat -c %Y "$artifact" 2>/dev/null)
+	case "$backup_ts" in
+		''|*[!0-9]*)
+			emit_health_event backup 1 "nas-backup: could not stat $artifact to publish Last Bckup counter"
+			return 0
+			;;
+	esac
+	now=$("$DATE_BIN" +%s)
+	mkdir -p "$(dirname "$BACKUP_LAST_FILE")" 2>/dev/null
+	tmp="$BACKUP_LAST_FILE.$$.tmp"
+	if { printf 'ts=%s\n' "$now"; printf 'backup_ts=%s\n' "$backup_ts"; } > "$tmp" \
+		&& chmod 644 "$tmp" \
+		&& mv -f "$tmp" "$BACKUP_LAST_FILE"; then
+		return 0
+	fi
+	rm -f "$tmp"
+	emit_health_event backup 1 "nas-backup: could not publish Last Bckup counter ($BACKUP_LAST_FILE)"
+	return 0
+}
+
+do_capture_and_derive() {
+	# CORE steps only below -- these gate the anchor. A failure here means
+	# this week's backup genuinely didn't happen, so the anchor stays owed
+	# and do_scheduled_run's caller logs it. Auxiliary steps (baseline
+	# verify/repair, GFS prune) are handled AFTER this function returns
+	# success -- their failure is real and worth logging, but doesn't mean
+	# the actual protective backup this week failed, so it must NOT block
+	# the anchor or read as "backup failed" (a prune hiccup retries fine
+	# next week regardless; blocking on it would falsely flag a week that
+	# actually succeeded).
+	# Second-granularity tag, NOT day-only -- a real bug caught during
+	# review. A day-only tag ("%Y-%m-%d") collides with itself on any
+	# same-day retry, and the most likely same-day retry is an operator
+	# running `run --force` right after seeing a core-failure event --
+	# exactly the case --force exists for. `zfs snapshot ds@tag` on an
+	# already-existing tag fails outright ("dataset already exists"),
+	# which would make the deliberate retry path fail for a reason
+	# unrelated to anything actually being wrong.
+	gen_tag=$("$DATE_BIN" +%Y-%m-%dT%H%M%S)
+	root_ds="$BACKUP_DS/os-root"
+
+	# The admin login whose authorized_keys the capture keeps in meta/
+	# (a restore needs it to log in again) comes from the site directory.
+	# Checked before any work, so a missing site file fails the capture
+	# whole instead of leaving a capture without the keys.
+	admin=""
+	[ -r "$NAS_SITE/admin-user" ] && IFS= read -r admin < "$NAS_SITE/admin-user"
+	case $admin in
+	''|*[!a-z0-9_-]*)
+		echo "nas-backup: $NAS_SITE/admin-user missing, empty or not a login name" >&2
+		return 1 ;;
+	esac
+
+	# 1. rsync refresh of the bundled layout (root/efi/meta together, so
+	#    one snapshot below freezes all of it atomically).
+	#
+	#    --exclude=/etc/backupservice: the age private key must NEVER enter
+	#    the capture -- every snapshot would otherwise carry, in plaintext,
+	#    the key that decrypts every encrypted artifact this pipeline
+	#    produces (BUG-020). Restore-time key comes from the operator's
+	#    off-box copy, confirmed to exist 2026-08-08.
+	#
+	#    --delete: without it, files removed from the live system persist in
+	#    current/ forever and a restore resurrects them (BUG-057). History
+	#    is the snapshots' job, not current/'s.
+	#
+	#    rc=24 (some files vanished mid-transfer) is routine on a live-system
+	#    capture (logrotate, journald, apt churn) and the copy is still good;
+	#    treating it as failure cancelled real weekly backups (BUG-055).
+	#    rc=23 (partial transfer, e.g. one unreadable file) stays a failure:
+	#    unlike a vanished file, a file that EXISTS but didn't copy means the
+	#    capture is genuinely incomplete.
+	"$RSYNC" -a --delete --one-file-system \
+		--exclude=/proc --exclude=/sys --exclude=/dev --exclude=/run \
+		--exclude=/tmp --exclude=/var/tmp --exclude=/mnt --exclude=/media \
+		--exclude=/var/cache/apt/archives \
+		--exclude=/etc/backupservice \
+		/ "/$root_ds/root/"
+	rc=$?
+	[ "$rc" -eq 0 ] || [ "$rc" -eq 24 ] || return 1
+	"$RSYNC" -a --delete /boot/efi/ "/$root_ds/efi/" || return 1
+	mkdir -p "/$root_ds/meta"
+	cp -f "/home/$admin/.ssh/authorized_keys" \
+		"/$root_ds/meta/authorized_keys-$admin" 2>/dev/null
+
+	# 2. freeze this generation
+	"$ZFS" snapshot "$root_ds@$gen_tag" || return 1
+
+	# 3. derive /recovery's current copy: zfs send -c (compressed form,
+	#    reuses the on-disk zstd-3 representation) | age -R (public key,
+	#    no prompt -- this is the unattended path). This file's own mtime
+	#    is the intended future observation point for a `Last Bckup` panel
+	#    counter (BACKUP_PLAN.md item 6) -- NOT this script's own state
+	#    file, matching the same independent-observation boundary
+	#    Last Scrub/Last DskChk already use (never trust the scheduler's
+	#    own self-report). Deliberately chosen over observing os-root's
+	#    snapshot alone: a snapshot can exist even if THIS step below
+	#    fails, which would read false-green on the one artifact that
+	#    actually matters for tier 1's fast local restore.
+	mkdir -p "$RECOVERY_DIR/current"
+	send_and_encrypt "$root_ds@$gen_tag" \
+		"$RECOVERY_DIR/current/os-current.zfssend.age" \
+		-R "$AGE_TIER1_PUB" \
+		|| return 1
+
+	# 4. partition-table dump -- loose, unencrypted, OUTSIDE the captured
+	#    tree (needed before any decrypt/receive step is even possible).
+	tmp_pt="$RECOVERY_DIR/current/.partition-table.sgdisk.$$.tmp"
+	CLEANUP_TMPS="$tmp_pt"
+	"$SGDISK" --backup="$tmp_pt" /dev/nvme0n1 || { rm -f "$tmp_pt"; CLEANUP_TMPS=""; return 1; }
+	# Unchecked mv here used to leave the partition-table artifact silently
+	# stale on failure while still returning success (BUG-064d).
+	mv -f "$tmp_pt" "$RECOVERY_DIR/current/partition-table.sgdisk" \
+		|| { rm -f "$tmp_pt"; CLEANUP_TMPS=""; return 1; }
+	CLEANUP_TMPS=""
+
+	# 5. publish Last Bckup -- after everything above, at the true end of
+	#    core success, per BACKUP_PLAN.md item 6's placement rule.
+	publish_backup_last
+
+	return 0
+}
+
+# Auxiliary steps -- called by do_scheduled_run only AFTER the core
+# capture succeeds. Failures here are logged directly (severity 1, same
+# reasoning as the core-failure path) but never propagate back into the
+# anchor/owed state.
+do_auxiliary_steps() {
+	root_ds="$BACKUP_DS/os-root"
+
+	if [ -f "$RECOVERY_DIR/baseline/os-baseline.zfssend.age" ]; then
+		# verify_and_repair_baseline emits its own per-cause events
+		# (suspect-key withhold, repair-unverifiable, repair-failed,
+		# repaired-OK) -- no generic emit here or every failure would
+		# double-log (one incident, two annunciator lines).
+		verify_and_repair_baseline || :
+	fi
+
+	if ! gfs_prune "$root_ds" "$GFS_WEEKLY" "$GFS_MONTHLY" "$GFS_YEARLY"; then
+		emit_health_event "backup" 1 "nas-backup: GFS pruning of os-root snapshots had at least one failure"
+	fi
+}
+
+# Verify one encrypted baseline artifact end to end. Two passes on purpose:
+# the old single pipe `age -d | zfs receive -n` reported only receive's exit
+# status, so an age decrypt failure whose partial stream receive tolerated
+# read as "baseline OK" (BUG-021) -- the same masked-pipe-exit bug
+# send_and_encrypt's header documents for the write direction, never
+# mirrored here. Pass 1 checks age's own exit; pass 2 checks the stream.
+# Costs one extra decrypt of a ~10G file, weekly; no temp-file headroom.
+verify_baseline_file() {
+	"$AGE" -d -i "$AGE_TIER1_KEY" "$1" >/dev/null 2>&1 || return 1
+	"$AGE" -d -i "$AGE_TIER1_KEY" "$1" 2>/dev/null \
+		| "$ZFS" receive -n "$BACKUP_DS/_verify_scratch" >/dev/null 2>&1
+}
+
+verify_and_repair_baseline() {
+	baseline="$RECOVERY_DIR/baseline/os-baseline.zfssend.age"
+	verify_baseline_file "$baseline" && return 0
+
+	# Cause gate (BUG-056): if the key cannot decrypt the CURRENT artifact
+	# either, the fault is the KEY, not the baseline -- the on-disk baseline
+	# may still be perfectly good and decryptable by the off-box key copy.
+	# Overwriting it with a fresh archive encrypted to the same suspect
+	# local pub would destroy the last recoverable disaster baseline.
+	cur="$RECOVERY_DIR/current/os-current.zfssend.age"
+	if [ -f "$cur" ] && ! "$AGE" -d -i "$AGE_TIER1_KEY" "$cur" >/dev/null 2>&1; then
+		echo "nas-backup: key cannot decrypt current artifact either -- suspect KEY, baseline NOT overwritten" >&2
+		emit_health_event "backup" 1 "nas-backup: baseline verify failed but key also fails on current artifact -- suspect key, repair withheld"
+		return 1
+	fi
+
+	echo "nas-backup: /recovery baseline failed integrity check, repairing from vault" >&2
+
+	# Repair to a temp, verify the temp actually decrypts, THEN replace.
+	# send_and_encrypt returning 0 means "send+encrypt ran", not "result
+	# decrypts" -- without this re-verify a repair could clobber the
+	# baseline with an undecryptable file weekly, forever, silently.
+	repair_tmp="$baseline.$$.repair.tmp"
+	if ! send_and_encrypt "$BACKUP_DS/baseline@initial" "$repair_tmp" \
+		-R "$AGE_TIER1_PUB"; then
+		rm -f "$repair_tmp"
+		emit_health_event "backup" 1 "nas-backup: /recovery baseline failed integrity check AND repair from vault also failed"
+		return 1
+	fi
+	if ! verify_baseline_file "$repair_tmp"; then
+		rm -f "$repair_tmp"
+		emit_health_event "backup" 1 "nas-backup: baseline repair produced an artifact that does not verify -- old baseline left in place"
+		return 1
+	fi
+	mv -f "$repair_tmp" "$baseline" || { rm -f "$repair_tmp"; return 1; }
+	# Repair is a real event even when it works: a weekly-recurring repair
+	# means something upstream keeps corrupting the baseline, and silence
+	# here was how that loop stayed invisible (BUG-056 gap 3).
+	emit_health_event "backup" 1 "nas-backup: /recovery baseline was corrupt; repaired from vault and re-verified OK"
+	return 0
+}
+
+# ---------------------------------------------------------------------
+# GFS pruning -- for os-root. Parameterized on slot counts rather than
+# hardcoded, in case a second GFS-pruned dataset is ever added later.
+#
+# CAUTION: this destroys zfs snapshots. Untested against live data by
+# design (see file header) -- verify against synthetic snapshot names on
+# a scratch dataset before this ever runs for real. A bug here can
+# destroy real backup history, not just fail loudly.
+# ---------------------------------------------------------------------
+
+gfs_prune() {
+	# Args: dataset recent_count monthly_count yearly_count
+	ds="$1"; recent="$2"; monthly="$3"; yearly="$4"
+
+	# A failed list must NOT read as "nothing to prune": pool suspended or
+	# dataset renamed would otherwise make prune a silent permanent no-op,
+	# accumulating snapshots against the quota with zero signal (BUG-063).
+	# Empty output with rc=0 (genuinely no snapshots) stays a clean return.
+	snap_list=$("$ZFS" list -t snapshot -H -o name -s creation "$ds" 2>/dev/null) || return 1
+	[ -n "$snap_list" ] || return 0
+
+	to_destroy=$(printf '%s\n' "$snap_list" | awk -v r="$recent" -v m="$monthly" -v y="$yearly" '
+		{
+			split($0, parts, "@"); tag = parts[2]
+			# ONLY snapshots this script itself created (%Y-%m-%dT%H%M%S
+			# tags) may enter the buckets. A foreign name (operator
+			# @pre-upgrade, sanoid @autosnap_...) must be invisible here:
+			# bucketed, it either steals a monthly/yearly slot (evicting a
+			# real backup early) or is itself selected for destroy; both
+			# directions lose data (BUG-054). Skipped entirely, it is
+			# never counted and never destroyed.
+			if (tag !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]$/) next
+			n++; name[n] = $0
+			split(tag, d, "-")
+			yr[n] = d[1]; mo[n] = d[2]
+		}
+		END {
+			# order[]: newest-first index into name[]/yr[]/mo[]
+			for (i = n; i >= 1; i--) order[n - i + 1] = i
+
+			for (k = 1; k <= r && k <= n; k++) keep[order[k]] = 1
+
+			lastmonth = ""; seenmonth = 0
+			for (k = r + 1; k <= n; k++) {
+				i = order[k]
+				key = yr[i] mo[i]
+				if (key != lastmonth) {
+					seenmonth++
+					if (seenmonth <= m) { keep[i] = 1; lastmonth = key }
+				}
+			}
+
+			lastyear = ""; seenyear = 0
+			for (k = 1; k <= n; k++) {
+				i = order[k]
+				if (yr[i] != lastyear) {
+					seenyear++
+					if (seenyear <= y) { keep[i] = 1; lastyear = yr[i] }
+				}
+			}
+
+			for (i = 1; i <= n; i++) if (!(i in keep)) print name[i]
+		}
+	')
+
+	[ -n "$to_destroy" ] || return 0
+
+	# The while loop below runs in a subshell (right side of a pipe) --
+	# a failure inside it can't set a variable the caller would see, so
+	# use a file marker instead. Without this, a real `zfs destroy`
+	# failure would silently vanish and gfs_prune would always report
+	# success regardless of what actually happened.
+	fail_marker="$STATE_DIR/.prune_fail.$$"
+	rm -f "$fail_marker"
+	printf '%s\n' "$to_destroy" | while IFS= read -r snap; do
+		if [ -n "$snap" ]; then
+			"$ZFS" destroy "$snap" || : > "$fail_marker"
+		fi
+	done
+	if [ -f "$fail_marker" ]; then
+		rm -f "$fail_marker"
+		return 1
+	fi
+	return 0
+}
+
+# ---------------------------------------------------------------------
+# tier3-sync / tier3-health / tier3-eject
+#
+# Deliberately, neither of these calls emit_health_event on failure, unlike
+# the scheduled OS-backup path. Both are manual, at-the-
+# keyboard actions (BACKUP_PLAN.md "Tier 3 detail") -- the operator running
+# one sees a failure directly in their terminal in real time. The shared
+# events log exists for the UNATTENDED path, where nobody's watching and
+# it's the only way anyone finds out; that reasoning doesn't apply here.
+# tier3-health's one existing emit_health_event call is different in kind:
+# it's reporting a discovered DRIVE CONDITION worth a persistent record,
+# not a this-command-failed signal.
+# ---------------------------------------------------------------------
+
+# tier3-sync and tier3-health import the tier-3 pool themselves when it
+# is not imported yet (TIER3_IMPORT_PLAN.md). Only the tier-3 partition is read: `-d` names
+# the one device the label link resolves to, never a bare import (see
+# tier3-eject for why). The import is never forced: a pool last used by
+# the rescue boot (a different hostid) is left to the operator, per the
+# operator manual's edge case. Where the pool mounts is not judged here;
+# tier3-sync's findmnt guard does that. Nothing exports automatically:
+# tier3-eject stays the only way the pool leaves. Variables are t3-
+# prefixed because sh has no locals and the callers use dev/err.
+tier3_ensure_imported() {
+	"$ZPOOL" list -H -o name "$TIER3_POOL" >/dev/null 2>&1 && return 0
+	t3dev=$(readlink -f "$TIER3_LINK" 2>/dev/null) || t3dev=""
+	if [ ! -e "$TIER3_LINK" ] || [ -z "$t3dev" ] || [ ! -b "$t3dev" ]; then
+		echo "nas-backup: tier-3 drive not detected -- plug it in" >&2
+		exit 1
+	fi
+	# zpool's own text is shown on success too: an import that works but
+	# cannot mount exits 0 with "Import was successful, but unable to
+	# mount some datasets", the real reason tier3-sync's guard then fires.
+	if ! t3err=$("$ZPOOL" import -d "$t3dev" -R "$TIER3_MOUNT" "$TIER3_POOL" 2>&1); then
+		printf '%s\n' "$t3err" >&2
+		case "$t3err" in
+			*"previously in use from another system"*)
+				echo "nas-backup: the rescue boot used this drive last; see the operator manual's edge case for importing it by hand" >&2
+				;;
+		esac
+		if "$ZPOOL" list -H -o name "$TIER3_POOL" >/dev/null 2>&1; then
+			echo "nas-backup: $TIER3_POOL is imported anyway -- run tier3-eject before unplugging" >&2
+		fi
+		exit 1
+	fi
+	[ -n "$t3err" ] && printf '%s\n' "$t3err" >&2
+	echo "nas-backup: imported $TIER3_POOL at $TIER3_MOUNT -- run tier3-eject before unplugging"
+}
+
+cmd_tier3_sync() {
+	tier3_ensure_imported
+	# `[ -d ]` passes on the permanent stub directory whether or not the
+	# drive is mounted (BUG-058): unmounted, the multi-GB send stream +
+	# encrypted copy would land on the ROOT filesystem under the stub,
+	# potentially filling /, then report "complete". findmnt asks the real
+	# question -- is a filesystem actually mounted at this path.
+	"$FINDMNT" -n "$TIER3_MOUNT" >/dev/null 2>&1 || {
+		echo "nas-backup tier3-sync: nothing is mounted at $TIER3_MOUNT -- if the pool is imported, check its mountpoint: \`zfs set mountpoint=/ $TIER3_POOL\`, then rerun" >&2
+		exit 1
+	}
+
+	latest=$("$ZFS" list -t snapshot -H -o name -s creation "$BACKUP_DS/os-root" 2>/dev/null | tail -1)
+	[ -n "$latest" ] || {
+		echo "nas-backup tier3-sync: no os-root snapshot exists yet" >&2
+		exit 1
+	}
+
+	mkdir -p "$TIER3_MOUNT/current"
+	# Terminal echo disabled for the WHOLE window, not just from a
+	# warning message -- BUG found+fixed 2026-09-04, reproduced
+	# byte-for-byte in a real pty before being called fixed.
+	# `send_and_encrypt` runs the entire `zfs send` to a temp file on the
+	# tier-3 drive BEFORE `age` ever starts -- a real, possibly
+	# multi-minute gap for a multi-GB snapshot written over USB. Without
+	# this, a passphrase typed during that gap lands on a normal,
+	# still-echoing terminal (nothing has touched termios yet) and sits
+	# buffered, silently consumed as `age`'s first answer the instant it
+	# starts -- both a plaintext echo AND the operator never realizing
+	# their early input already "answered" the prompt. A warning message
+	# alone doesn't close this: it only helps an operator who reads and
+	# waits, not one who types quickly. Disabling echo for the real
+	# at-risk window closes it regardless of timing. `stty -g` snapshots
+	# the FULL terminal state (not just echo) so restore is exact; failure
+	# to snapshot (no tty) is not fatal -- `stty -echo`/`stty echo` below
+	# then simply no-op harmlessly via the 2>/dev/null.
+	echo "nas-backup tier3-sync: reading vault snapshot (can take a while for a large capture), then age will prompt for a passphrase"
+	old_stty=$("$STTY" -g 2>/dev/null) || old_stty=""
+	"$STTY" -echo 2>/dev/null
+	send_and_encrypt "$latest" "$TIER3_MOUNT/current/os-current.zfssend.age" -p
+	sync_status=$?
+	[ -n "$old_stty" ] && "$STTY" "$old_stty" 2>/dev/null
+	[ "$sync_status" -eq 0 ] || return 1
+
+	tmp_pt="$TIER3_MOUNT/current/.partition-table.sgdisk.$$.tmp"
+	"$SGDISK" --backup="$tmp_pt" /dev/nvme0n1 || return 1
+	mv -f "$tmp_pt" "$TIER3_MOUNT/current/partition-table.sgdisk"
+
+	echo "nas-backup tier3-sync: complete"
+}
+
+# BUG-074: the health-events log is shared by five writers (nas-feed-zpool,
+# nas-feed-smart, nas-maint, nas-maint-finalize, nas-backup) and is
+# rewritten in place by nas-maint's nightly archive step, which moves
+# acknowledged lines out. Every append and that rewrite hold one lock,
+# "<log>.lock", so no line can land in a copy the step has already read.
+# A lock that cannot be had (flock missing, lock file unopenable, held past
+# 10 s) never costs the event: the line is then appended without it.
+# DUPLICATED verbatim in all five writers; EVENTS_LOCK_TESTS.sh fails if the
+# copies drift. $1 = log path, $2..$5 = timestamp, severity, source, message.
+append_health_line() {
+	flock -w 10 -E 75 "$1.lock" sh -c \
+		'printf "%s\t%s\t%s\t%s\n" "$2" "$3" "$4" "$5" >> "$1"' \
+		_ "$1" "$2" "$3" "$4" "$5"
+	case $? in
+		0) return 0 ;;
+		66|75|126|127) ;;
+		*) return 1 ;;
+	esac
+	printf '%s\t%s\t%s\t%s\n' "$2" "$3" "$4" "$5" >> "$1"
+}
+
+emit_health_event() {
+	# Args: source severity(1-3) message
+	# One-shot edge-log write. NEVER on a routine all-clear -- only ever
+	# called from a real-problem path (general feeder principle).
+	#
+	# Log line format verified directly against poll.lua's own parser
+	# (EVENTS_COUNTER_PLAN.md "Log line format"): tab-separated
+	# <ts>\t<severity>\t<source>\t<message>, field 2 read with
+	# tonumber(fields[2]) (poll.lua ~line 1301). A real bug caught here
+	# during review: an earlier version wrote source before severity
+	# (ts/src/sev/msg) -- field 2 was then the source STRING (e.g.
+	# "backup"), tonumber() on that is nil, and the parser's own lenient-
+	# parse rule clamps a non-numeric severity straight to 3. Every event
+	# this script ever logged would have silently rendered as severity 3
+	# (red) regardless of the actual 1/2/3 passed in. Fixed field order
+	# below; verified by replicating poll.lua's exact parse expression
+	# against sample output lines for severities 1/2/3.
+	#
+	# A real gap caught during review, checked directly against
+	# nas-maint's own precedent: its log_event() falls back to a
+	# journal line (via its own journal_log()) if the health-events.log
+	# write itself fails -- confirmed by reading nas-maint's source
+	# directly, not assumed. This function had no equivalent fallback.
+	# That matters more here than it sounds: emit_health_event is the
+	# LAST-RESORT path, only ever called after something else already
+	# failed (core capture, baseline repair, GFS prune, a SMART failure,
+	# a sanoid failure) -- if this write itself silently fails too
+	# (permissions, disk full, whatever), the operator gets ZERO signal
+	# that anything went wrong at all, anywhere. Fixed with the same
+	# fallback shape nas-maint's journal_log() uses: logger(1) if
+	# present, else a plain stderr line -- no separate override var,
+	# matching nas-maint's own bare (non-overridable) use of `logger`.
+	src="$1"; sev="$2"; msg="$3"
+	ts=$("$DATE_BIN" +%s.%N)
+	mkdir -p "$(dirname "$EVENTS_LOG")" 2>/dev/null
+	append_health_line "$EVENTS_LOG" "$ts" "$sev" "$src" "$msg" 2>/dev/null \
+		|| logger -t nas-backup -- "could not append health-events line: $msg" 2>/dev/null \
+		|| printf 'nas-backup: could not append health-events line: %s\n' "$msg" >&2
+}
+
+cmd_tier3_health() {
+	# Auto-detect from the already-imported pool -- the operator
+	# shouldn't have to run `lsblk` and pass an env var every time when
+	# `zpool status` already knows the real device path. `-P` prints
+	# the full path (e.g. `/dev/sdi3`); strip the trailing partition
+	# digits to get the WHOLE-DISK device SMART actually needs (a
+	# partition device is not what `-d sntasmedia` expects -- verified
+	# against the whole disk, `/dev/sdi`, in practice). Explicit
+	# NAS_TIER3_DEVICE still overrides, and then nothing is imported.
+	# Otherwise the pool is imported first if needed. The status path is
+	# resolved with readlink -f before the digits are stripped: a pool
+	# imported by hand through a /dev/disk/ link shows the link, which
+	# has no partition digits to strip.
+	dev="${NAS_TIER3_DEVICE:-}"
+	if [ -z "$dev" ]; then
+		tier3_ensure_imported
+		pool_dev=$("$ZPOOL" status -P "$TIER3_POOL" 2>/dev/null | awk '/\/dev\// {print $1; exit}')
+		[ -n "$pool_dev" ] && pool_dev=$(readlink -f "$pool_dev" 2>/dev/null)
+		[ -n "$pool_dev" ] && dev=$(printf '%s\n' "$pool_dev" | sed 's/[0-9]*$//')
+	fi
+	if [ -z "$dev" ]; then
+		echo "nas-backup tier3-health: could not auto-detect the tier-3 device (is $TIER3_POOL imported?) -- set NAS_TIER3_DEVICE=/dev/sdX instead" >&2
+		exit 2
+	fi
+
+	out=$("$SMARTCTL" -d "$TIER3_SMART_DEVTYPE" -a "$dev" 2>&1)
+	overall_raw=$(printf '%s\n' "$out" | grep -i "SMART overall-health" | awk -F': ' '{print $2}')
+
+	# One-shot retry: the USB bridge (sntasmedia translation) sometimes
+	# fails its first SMART query in a session -- reproduced live
+	# 2026-09-04, five back-to-back real invocations: 1 failed, the
+	# other 4 (including three run consecutively right after) all
+	# succeeded cleanly. Real USB bridge timing flakiness, not a drive
+	# problem and not a race with anything else on this box -- confirmed
+	# neither smartd nor the pool's own 5-min SMART feeder ever touch
+	# this device at all. A brief pause then one retry is cheap and
+	# turns a false "unknown" into a real reading most of the time.
+	if [ -z "$overall_raw" ]; then
+		sleep 2
+		out=$("$SMARTCTL" -d "$TIER3_SMART_DEVTYPE" -a "$dev" 2>&1)
+		overall_raw=$(printf '%s\n' "$out" | grep -i "SMART overall-health" | awk -F': ' '{print $2}')
+	fi
+
+	if [ -z "$overall_raw" ]; then
+		overall="unknown -- check -d sat / USB bridge SMART passthrough, see BACKUP_PLAN.md tier3-health caveat"
+	else
+		overall="$overall_raw"
+	fi
+
+	# Both ATA attribute names (Percentage_Used, underscored) and NVMe log
+	# field names (Percentage Used:, spaced) are matched -- this drive
+	# reports NVMe-style via the sntasmedia translation, but the field
+	# names differ enough that both can coexist in one pattern safely.
+	wear=$(printf '%s\n' "$out" | grep -iE 'Percentage_Used|SSD_Life_Left|Media_Wearout|Percentage Used:' | head -1)
+	spare=$(printf '%s\n' "$out" | grep -i 'Available Spare:' | head -1)
+	realloc=$(printf '%s\n' "$out" | grep -i 'Reallocated_Sector_Ct' | head -1)
+	uncorrect=$(printf '%s\n' "$out" | grep -iE 'Reported_Uncorrect|Media and Data Integrity Errors:' | head -1)
+	temp=$(printf '%s\n' "$out" | grep -iE 'Temperature_Celsius|Airflow_Temperature|^Temperature:' | head -1)
+	poh=$(printf '%s\n' "$out" | grep -iE 'Power_On_Hours|Power On Hours:' | head -1)
+	written=$(printf '%s\n' "$out" | grep -iE 'Total_LBAs_Written|Total_Host_Writes|Data Units Written:' | head -1)
+	unsafe_shutdowns=$(printf '%s\n' "$out" | grep -i 'Unsafe Shutdowns:' | head -1)
+
+	printf '=== tier-3 physical health (%s) ===\n' "$dev"
+	printf 'overall SMART status : %s\n' "$overall"
+	printf 'wear/life remaining  : %s\n' "${wear:-not reported}"
+	printf 'available spare      : %s\n' "${spare:-not reported}"
+	printf 'reallocated sectors  : %s\n' "${realloc:-not reported}"
+	printf 'uncorrectable errors : %s\n' "${uncorrect:-not reported}"
+	printf 'temperature          : %s\n' "${temp:-not reported}"
+	printf 'power-on hours       : %s\n' "${poh:-not reported}"
+	printf 'total bytes written  : %s\n' "${written:-not reported}"
+	printf 'unsafe shutdowns     : %s\n' "${unsafe_shutdowns:-not reported}"
+
+	# Branches on overall_raw (what smartctl actually reported), NOT the
+	# human-readable `overall` display string -- an earlier version of
+	# this matched against the display string, which meant "couldn't read
+	# SMART at all" (a USB-bridge passthrough problem) fell into the same
+	# branch as "SMART genuinely reported a failure" and told the operator
+	# to replace a drive that might be perfectly healthy. Unparseable and
+	# genuinely-failed are different problems and get different messages.
+	case "$overall_raw" in
+		*PASSED*|*OK*)
+			printf '\nNo failure reported. Review wear/life-remaining above yourself --\n'
+			printf 'automatic threshold classification is not yet wired to a confirmed\n'
+			printf 'attribute format for the chosen drive.\n'
+			;;
+		"")
+			printf '\nCould not read SMART overall-health at all -- likely a USB bridge\n'
+			printf 'passthrough problem (see -d sat caveat above), not necessarily a bad\n'
+			printf 'drive. Not treated as a failure; investigate the passthrough first.\n'
+			;;
+		*)
+			printf '\n*** REPLACE THIS DRIVE *** SMART reports a failure.\n'
+			emit_health_event "tier3health" 3 "tier3-health: SMART overall-health not PASSED on $dev"
+			;;
+	esac
+}
+
+# find-and-disconnect in one step, by pool NAME -- works regardless of
+# which /dev/sdX the drive enumerates as on a given plug-in, so unlike
+# tier3-health there's no device-path argument to get right first.
+#
+# Deliberately NEVER calls a bare `zpool import` (no -d, no pool name) --
+# a real bug caught 2026-08-04: that form scans every attached block
+# device's leading/trailing sectors for ZFS labels, including the 8
+# vault HDDs, so every run of this command hit the whole array regardless
+# of whether tier 3 itself was even connected. (At the time that also
+# woke the array from hd-idle's spin-down; hd-idle was removed later the
+# same day, but the pointless full-array scan is reason enough on its
+# own -- do not reintroduce the bare form.)
+# `zpool export $TIER3_POOL` alone never touches other
+# devices -- if the pool isn't imported it just fails against ZFS's own
+# in-memory pool list ("no such pool"), no hardware probed either way --
+# so that single call is enough to answer both "is it here" and "is it
+# now safe," without ever needing a system-wide scan.
+#
+# Also deliberately stops at `zpool export` and does NOT follow it with
+# `sync` or `udisksctl power-off` -- verified directly against the real
+# tier-3 drive 2026-08-04: this bridge doesn't handle a SYNCHRONIZE CACHE
+# command cleanly, and issuing one (via either of those) makes it drop
+# off the USB bus outright (`Synchronize Cache(10) failed`, then a kernel
+# `USB disconnect`). Harmless AFTER a clean export -- no ZFS state is
+# mid-write at that point -- but it's a hard disconnect, not a graceful
+# one, and chasing it with more flush commands doesn't make it any safer.
+# `zpool export` completing successfully is the actual safety condition;
+# whether the drive then powers off gracefully or the operator just pulls
+# it is cosmetic past that point.
+cmd_tier3_eject() {
+	err=$("$ZPOOL" export "$TIER3_POOL" 2>&1)
+	rc=$?
+
+	if [ "$rc" -eq 0 ]; then
+		echo "nas-backup tier3-eject: '$TIER3_POOL' exported -- safe to unplug now"
+		return 0
+	fi
+
+	case "$err" in
+		*"no such pool"*)
+			echo "nas-backup tier3-eject: '$TIER3_POOL' not imported (not connected, or not yet built) -- already safe to unplug"
+			;;
+		*)
+			echo "nas-backup tier3-eject: export of '$TIER3_POOL' failed -- do NOT unplug, see error below" >&2
+			echo "$err" >&2
+			exit 1
+			;;
+	esac
+}
+
+# ---------------------------------------------------------------------
+# restore-list / restore-file
+#
+# Operator-run recovery from ANY vault snapshot -- not just this script's
+# own os-root/baseline, but also Samba's own datasets (vault/public,
+# vault/users/*). Deliberately root-only, at-the-keyboard, no self-service:
+# `shadow_copy2`'s "Previous Versions" is a Windows-Explorer-specific UI
+# with no equivalent on most client devices (see BACKUP_PLAN.md
+# "Restore-from-snapshot commands"), so when someone loses a file, the
+# operator recovers it, not the end user. Read-only against the
+# snapshot; never `zfs rollback` (dataset-wide, destroys everything
+# since the snapshot) -- that stays a deliberate, fully-manual `zfs`
+# command if it's ever genuinely wanted, not something this wraps and
+# makes easy to run casually.
+# ---------------------------------------------------------------------
+
+cmd_restore_list() {
+	ds="${1:-}"
+	if [ -z "$ds" ]; then
+		echo "nas-backup restore-list: usage: nas-backup restore-list <dataset>" >&2
+		exit 2
+	fi
+
+	out=$("$ZFS" list -t snapshot -H -o name,creation -s creation "$ds" 2>&1)
+	status=$?
+	if [ "$status" -ne 0 ]; then
+		echo "nas-backup restore-list: $out" >&2
+		exit 1
+	fi
+	if [ -z "$out" ]; then
+		echo "nas-backup restore-list: no snapshots found for $ds" >&2
+		exit 1
+	fi
+	printf '%s\n' "$out"
+}
+
+cmd_restore_file() {
+	# Positional args read via ${N:-} (empty, not unbound, under set -u) so
+	# a missing arg is caught by the check below with a clean message --
+	# same shift-count trap as the old userdata --target bug (shifting past
+	# the actual argument count is a hard shell error in dash), avoided the
+	# same way: verify the count is really there BEFORE shifting past it.
+	ds="${1:-}"
+	snap="${2:-}"
+	relpath="${3:-}"
+	if [ -z "$ds" ] || [ -z "$snap" ] || [ -z "$relpath" ]; then
+		echo "nas-backup restore-file: usage: nas-backup restore-file <dataset> <snapshot-tag> <relative-path> [--dest <path> | --in-place]" >&2
+		exit 2
+	fi
+	# A real, if minor, gap caught during review: dropping a positional
+	# arg (e.g. forgetting <snapshot-tag>) lets a following flag slide
+	# into that slot -- all three of ds/snap/relpath still look "present"
+	# to the check above, so this fell through and failed later with a
+	# confusing "does not exist" naming a path like ".zfs/snapshot/--dest/
+	# somefile" instead of pointing at the actual mistake. Confirmed
+	# directly, then closed with a plain "looks like a flag" guard.
+	case "$snap" in
+		--*) echo "nas-backup restore-file: '$snap' looks like a flag, not a snapshot tag -- missing an argument? usage: nas-backup restore-file <dataset> <snapshot-tag> <relative-path> [--dest <path> | --in-place]" >&2; exit 2 ;;
+	esac
+	case "$relpath" in
+		--*) echo "nas-backup restore-file: '$relpath' looks like a flag, not a path -- missing an argument? usage: nas-backup restore-file <dataset> <snapshot-tag> <relative-path> [--dest <path> | --in-place]" >&2; exit 2 ;;
+	esac
+	# Traversal guards (BUG-023/BUG-062). A `..` in snap escapes the
+	# .zfs/snapshot tree entirely -- the command would silently "restore"
+	# from the LIVE filesystem while claiming to read a snapshot. A `..` in
+	# relpath escapes the mountpoint (--in-place) or /root/restored (the
+	# default dest) and overwrites an unrelated live file. Both are
+	# at-the-keyboard footguns during exactly the stressful moment this
+	# command exists for. A snapshot tag also never legitimately contains
+	# a slash at all.
+	case "$snap" in
+		*/*|..) echo "nas-backup restore-file: snapshot tag '$snap' contains '/' or is '..' -- not a valid tag" >&2; exit 2 ;;
+	esac
+	case "/$relpath/" in
+		*/../*) echo "nas-backup restore-file: path '$relpath' contains a '..' component -- refusing to leave the snapshot/restore tree" >&2; exit 2 ;;
+	esac
+	shift 3
+
+	dest=""
+	inplace=0
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--dest)
+				if [ $# -lt 2 ]; then
+					echo "nas-backup restore-file: --dest requires a value" >&2
+					exit 2
+				fi
+				dest="$2"; shift 2 ;;
+			--dest=*) dest="${1#--dest=}"; shift ;;
+			--in-place) inplace=1; shift ;;
+			*) echo "nas-backup restore-file: unknown argument: $1" >&2; exit 2 ;;
+		esac
+	done
+
+	if [ -n "$dest" ] && [ "$inplace" -eq 1 ]; then
+		echo "nas-backup restore-file: --dest and --in-place are mutually exclusive" >&2
+		exit 2
+	fi
+
+	# Resolve the dataset's real mountpoint rather than assuming
+	# "/$dataset" -- mountpoints can be customized, and this also doubles
+	# as the dataset-existence check (a nonexistent dataset fails this
+	# command cleanly, confirmed directly: exit 1, no stdout). "none" and
+	# "legacy" are real ZFS mountpoint property VALUES, not paths --
+	# confirmed directly ("legacy" on a dataset created with
+	# `-o mountpoint=legacy`). "-" is a third one, also confirmed directly:
+	# a zvol (`zfs create -V ...`) has no mountpoint property at all, and
+	# `zfs get` prints "-" for "not applicable" rather than erroring --
+	# without this case, "-/.zfs/snapshot/..." was silently built as if
+	# "-" were a real directory, failing downstream with a confusing
+	# "does not exist" instead of a clear "this is a zvol" message. All
+	# three rejected rather than silently treated as a directory name.
+	# None of this system's own datasets are zvols or use legacy
+	# mounting, but this command runs against arbitrary operator-supplied
+	# dataset names, not just ours.
+	mountpoint=$("$ZFS" get -H -o value mountpoint "$ds" 2>/dev/null)
+	case "$mountpoint" in
+		''|none|legacy|-)
+			echo "nas-backup restore-file: could not resolve a real mountpoint for dataset $ds (got '${mountpoint:-empty}') -- does it exist, and is it a normal auto-mounted filesystem dataset (not a zvol)?" >&2
+			exit 1
+			;;
+	esac
+
+	src="$mountpoint/.zfs/snapshot/$snap/$relpath"
+	if [ ! -e "$src" ]; then
+		echo "nas-backup restore-file: $src does not exist -- check the dataset, snapshot tag, and path" >&2
+		exit 1
+	fi
+
+	if [ "$inplace" -eq 1 ]; then
+		target="$mountpoint/$relpath"
+	elif [ -n "$dest" ]; then
+		target="$dest"
+	else
+		# Default lands on the OS root filesystem, deliberately NOT back
+		# onto vault -- this is for occasional single-file/small-directory
+		# recovery, not bulk restores, and never silently overwrites a
+		# live file unless --in-place is explicitly given.
+		target="/root/restored/$ds/$relpath"
+	fi
+
+	# A real bug caught during testing: `rsync -a src target` (no trailing
+	# slash, target not pre-existing) does NOT make target a copy of
+	# src's contents -- it creates target as a new parent directory and
+	# copies src INSIDE it under its own basename. Confirmed directly:
+	# restoring a directory landed its file one level too deep
+	# (target/album/file.txt instead of target/file.txt). Fixed by
+	# branching on file vs directory: a directory gets `mkdir -p "$target"`
+	# plus a TRAILING SLASH on both src and target (rsync's "copy contents
+	# into" form); a plain file is unaffected by this trap and keeps the
+	# original mkdir-parent-then-copy form. Re-verified after the fix with
+	# a real directory restore, both --in-place and default-destination.
+	if [ -d "$src" ]; then
+		mkdir -p "$target" || {
+			echo "nas-backup restore-file: could not create destination directory $target" >&2
+			exit 1
+		}
+		# rsync -a, not --delete: can only ADD data back, never remove
+		# something already live that wasn't asked about -- safest
+		# possible default when restoring a whole directory tree.
+		"$RSYNC" -a "$src/" "$target/" || {
+			echo "nas-backup restore-file: copy from $src to $target failed" >&2
+			exit 1
+		}
+	else
+		mkdir -p "$(dirname "$target")" || {
+			echo "nas-backup restore-file: could not create destination directory for $target" >&2
+			exit 1
+		}
+		"$RSYNC" -a "$src" "$target" || {
+			echo "nas-backup restore-file: copy from $src to $target failed" >&2
+			exit 1
+		}
+	fi
+	echo "nas-backup restore-file: restored $src -> $target"
+}
+
+# ---------------------------------------------------------------------
+# ---------------------------------------------------------------------
+# Weekly staleness escalation (BACKUP_PLAN.md "Weekly staleness
+# escalation", designed 2026-08-03). Closes the gap the rest of
+# cmd_snapshot_hook can't: it reports "ran and failed", never "ran,
+# succeeded, and produced nothing" or "never ran at all".
+# ---------------------------------------------------------------------
+
+stale_check_read() {
+	STALE_LAST_CHECK_TS=0
+	[ -f "$STALE_CHECK_STATE_FILE" ] || return 0
+	while IFS='=' read -r k v; do
+		case "$k" in
+			last_check_ts) STALE_LAST_CHECK_TS="$v" ;;
+		esac
+	done < "$STALE_CHECK_STATE_FILE"
+	# Same guard state_read() applies to its own two timestamp fields, and
+	# for the same reason: this file is root-writable outside this script
+	# (hand-edit, disk corruption), and a value that reaches the arithmetic
+	# below unfiltered can crash the whole process, not just fail cleanly.
+	# A leading zero is OCTAL inside $(( )) -- an 8/9 digit aborts outright
+	# ("Illegal number"), a 0-7-only leading-zero value silently computes
+	# the WRONG age. A value over ~18 digits overflows the same way.
+	# Confirmed directly: an unguarded `018` here aborts cmd_snapshot_hook
+	# entirely, before stale_check_write ever runs again -- since the bad
+	# value is never overwritten, every later invocation crashes
+	# identically, forever, breaking this hook's own always-exit-0
+	# contract permanently instead of just once.
+	case "$STALE_LAST_CHECK_TS" in
+		''|*[!0-9]*) STALE_LAST_CHECK_TS=0 ;;
+		*)
+			STALE_LAST_CHECK_TS="$(strip_lz "$STALE_LAST_CHECK_TS")"
+			[ "${#STALE_LAST_CHECK_TS}" -gt 18 ] && STALE_LAST_CHECK_TS=0
+			;;
+	esac
+	return 0
+}
+
+stale_check_write() {
+	mkdir -p "$STATE_DIR"
+	tmp="$STALE_CHECK_STATE_FILE.$$.tmp"
+	printf 'last_check_ts=%s\n' "$1" > "$tmp"
+	mv -f "$tmp" "$STALE_CHECK_STATE_FILE"
+}
+
+# Cycle-counting, not a day-threshold ladder -- this hook runs right after
+# Friday's own capture, so a totally dead schedule reads as exactly 7d old,
+# same as "just ran fine" under any threshold with the slack a weekly job
+# would normally get. floor() is free from integer division here. ts=0
+# (missing snapshot/artifact) falls out of the same formula with no special
+# case -- it just produces a very large week count, clamped by the caller.
+weeks_missed_since() {
+	echo $(( ($2 - $1) / 604800 ))
+}
+
+# Resolves sanoid.conf's [dataset] -> use_template -> [template_X] ->
+# autosnap chain and prints one covered dataset name per line (autosnap =
+# yes only). Single awk pass builds both maps as it reads; END resolves
+# the chain -- same result as reading the file twice, without actually
+# doing so. Dataset names are ZFS's own, which forbid whitespace, so
+# word-splitting the output in a `for` loop is safe.
+covered_sanoid_datasets() {
+	[ -f "$SANOID_CONF" ] || return 0
+	awk -F'=' '
+		/^[ \t]*#/ { next }
+		/^\[/ {
+			name = $0
+			gsub(/[][ \t]/, "", name)
+			section = name
+			next
+		}
+		NF < 2 { next }
+		{
+			k = $1; v = $2
+			sub(/#.*/, "", v)
+			gsub(/^[ \t]+|[ \t]+$/, "", k)
+			gsub(/^[ \t]+|[ \t]+$/, "", v)
+			if (k == "use_template") use[section] = v
+			if (k == "autosnap") autosnap[section] = v
+		}
+		END {
+			for (s in use) {
+				t = "template_" use[s]
+				if (autosnap[t] == "yes") print s
+			}
+		}
+	' "$SANOID_CONF"
+}
+
+# Gated on Friday OR last_check_ts older than 7 days -- NOT a bare
+# `date +%u = 5` test. The timer is Persistent=true, so a missed Friday
+# fires late (Saturday, on boot), and a bare weekday test would silently
+# skip reporting the one week that most needs it.
+weekly_staleness_check() {
+	# Same clock-sync guard run/suspend/skip already use, for the same
+	# reason: every value below (dow, age, weeks-missed) is only as good
+	# as `now`. An unsynchronized clock reading too far FORWARD would
+	# inflate every age computed here, producing a false-positive stale
+	# alarm on a system that's actually fine -- the exact cry-wolf failure
+	# mode this whole feature otherwise works to avoid. No event, no state
+	# write: skip entirely and let the next invocation (once synced) pick
+	# it back up cleanly, same as declining to persist state elsewhere on
+	# a bad clock.
+	clock_synced || return 0
+
+	now=$("$DATE_BIN" +%s)
+	dow=$("$DATE_BIN" +%u)
+	stale_check_read
+	age=$(( now - STALE_LAST_CHECK_TS ))
+	if [ "$dow" -ne 5 ] && [ "$STALE_LAST_CHECK_TS" -ne 0 ] && [ "$age" -lt 604800 ]; then
+		return 0
+	fi
+
+	# Respect suspend/skip -- a deliberately deferred week must not emit,
+	# otherwise the deferral primitives become unusable and push operators
+	# toward the mask the command surface above already rules out.
+	state_read
+	if [ "$ST_SUSPEND_UNTIL" -gt "$now" ] || [ "$ST_DISPOSITION" = "skipped" ]; then
+		stale_check_write "$now"
+		return 0
+	fi
+
+	# --- Check 1: backupservice's own snapshot + /recovery artifact ---
+	# Two legs, checked independently -- disagreement between them is
+	# itself diagnostic (fresh snapshot + stale artifact means the derive
+	# step specifically broke, not the capture).
+	#
+	# Gated on ST_DISPOSITION != "seeded" -- mirrors compute_owed()'s own
+	# never-seeded bootstrap exemption for the exact same underlying
+	# condition (ST_ANCHOR_CLOSED_TS -eq 0). Without this, the very first
+	# cmd_snapshot_hook invocation after a fresh deployment -- which is
+	# GUARANTEED to happen before any real backup exists, since
+	# compute_owed's own bootstrap branch always returns OWED=0 and the
+	# first-ever run has to be an operator-forced `run --force` -- reads
+	# "no snapshot, no artifact" and reports a false severity-3 alarm on a
+	# system that hasn't done anything wrong yet. Confirmed directly: a
+	# fresh, never-seeded state with nothing captured yet produced exactly
+	# that false alarm before this guard existed. Check 2 needs no
+	# equivalent gate -- sanoid self-heals by taking its first snapshot
+	# immediately on the first `--cron` call, in this same invocation,
+	# before Check 2 ever runs (see cmd_snapshot_hook's own deployment-
+	# order comment) -- Check 1 has no analogous self-heal, since
+	# do_capture_and_derive is Friday-gated, not unconditional.
+	if [ "$ST_DISPOSITION" != "seeded" ]; then
+		snap_ts=$("$ZFS" list -t snapshot -H -o creation -s creation -p "$BACKUP_DS/os-root" 2>/dev/null | tail -1)
+		case "$snap_ts" in ''|*[!0-9]*) snap_ts=0 ;; esac
+		art_ts=$(stat -c %Y "$RECOVERY_DIR/current/os-current.zfssend.age" 2>/dev/null)
+		case "$art_ts" in ''|*[!0-9]*) art_ts=0 ;; esac
+
+		snap_weeks=$(weeks_missed_since "$snap_ts" "$now")
+		art_weeks=$(weeks_missed_since "$art_ts" "$now")
+		sev1=$snap_weeks
+		[ "$art_weeks" -gt "$sev1" ] && sev1=$art_weeks
+		[ "$sev1" -gt 3 ] && sev1=3
+		if [ "$sev1" -ge 1 ]; then
+			# ts=0 (never existed) still falls through weeks_missed_since's
+			# plain arithmetic fine for severity (a huge number, clamped
+			# above same as any other 3+), but showing that huge number in
+			# the message reads as nonsense -- display "never" instead,
+			# for this text only.
+			if [ "$snap_ts" -eq 0 ]; then snap_disp=never; else snap_disp="${snap_weeks}w"; fi
+			if [ "$art_ts" -eq 0 ]; then art_disp=never; else art_disp="${art_weeks}w"; fi
+			emit_health_event backup-stale "$sev1" \
+				"weekly capture staleness: os-root snapshot $snap_disp behind, /recovery artifact $art_disp behind"
+		fi
+	fi
+
+	# --- Check 2: sanoid's vault snapshots ---
+	# --monitor-snapshots used purely as a boolean oracle -- it is the only
+	# component that knows which datasets are SUPPOSED to be covered, so
+	# it's what catches a dropped/typo'd sanoid.conf section. Depth comes
+	# from our own cycle math over the datasets it actually declares
+	# covered, never from parsing its version-coupled message text.
+	monitor_sev=0
+	if command -v "$SANOID" >/dev/null 2>&1; then
+		"$SANOID" --monitor-snapshots >/dev/null 2>&1 || monitor_sev=1
+	fi
+	worst_ds=""; worst_weeks=0; missing_ds=""
+	for ds in $(covered_sanoid_datasets); do
+		ts=$("$ZFS" list -t snapshot -H -o creation -s creation -p "$ds" 2>/dev/null | tail -1)
+		case "$ts" in
+			''|*[!0-9]*)
+				missing_ds="$missing_ds $ds"
+				continue
+				;;
+		esac
+		w=$(weeks_missed_since "$ts" "$now")
+		if [ "$w" -gt "$worst_weeks" ]; then
+			worst_weeks=$w
+			worst_ds=$ds
+		fi
+	done
+	sev2=$monitor_sev
+	[ "$worst_weeks" -gt "$sev2" ] && sev2=$worst_weeks
+	[ "$sev2" -gt 3 ] && sev2=3
+	[ -n "$missing_ds" ] && [ "$sev2" -lt 1 ] && sev2=1
+	if [ "$sev2" -ge 1 ]; then
+		if [ "$monitor_sev" -eq 0 ]; then mon_str=OK; else mon_str=non-zero; fi
+		msg="sanoid vault snapshot staleness: monitor-snapshots=$mon_str, worst=${worst_ds:-none} ${worst_weeks}w"
+		[ -n "$missing_ds" ] && msg="$msg, listed in sanoid.conf but missing from zfs:$missing_ds"
+		emit_health_event snapshot-stale "$sev2" "$msg"
+	fi
+
+	stale_check_write "$now"
+}
+
+cmd_snapshot_hook() {
+	# Invoked from nas-backup.service ExecStopPost. Fires on EVERY service
+	# activation -- success, failure, or a deferred/no-op run -- because
+	# systemd runs ExecStopPost even when ExecStart failed or never started.
+	# That is the point: the weekly vault snapshot must not depend on the
+	# backup having had work to do. sanoid decides cadence from its own
+	# policy (weekly, Friday 03:00), so a daily invocation is a deliberate
+	# no-op six days out of seven.
+	#
+	# Owns NO snapshot policy of its own -- policy lives in
+	# /etc/sanoid/sanoid.conf. See SAMBA_PLAN.md section 4.10; that plan owns
+	# the datasets, retention and the "never recursive on vault" rule.
+	#
+	# ALWAYS exits 0. A snapshot problem must not mark nas-backup.service
+	# failed: they are independent concerns, and a non-zero ExecStopPost
+	# would make a healthy backup look broken. The health-events log is the
+	# reporting channel, not the unit's exit status.
+	#
+	# Repeated failures produce repeated events by design. A snapshot engine
+	# that is missing or erroring every day IS a standing problem, not a
+	# transient edge -- and the alternative (edge-state tracking) would be
+	# more machinery than the failure warrants. Deployment order avoids the
+	# obvious noise case: sanoid installs during the Samba build, before this
+	# service is ever enabled.
+	if ! command -v "$SANOID" >/dev/null 2>&1; then
+		emit_health_event snapshot 1 "sanoid not installed -- vault snapshots are NOT running"
+		exit 0
+	fi
+	if ! "$SANOID" --cron >/dev/null 2>&1; then
+		emit_health_event snapshot 1 "sanoid --cron failed -- vault snapshots may be stale"
+	fi
+
+	# Weekly staleness escalation -- catches "ran, succeeded, produced
+	# nothing" and "never ran", neither of which the above can see. See
+	# BACKUP_PLAN.md "Weekly staleness escalation". Own emission cadence
+	# (at most once/week); does not affect this hook's own always-exit-0
+	# contract.
+	weekly_staleness_check
+
+	exit 0
+}
+
+# Dispatch
+# ---------------------------------------------------------------------
+
+main() {
+	# No arguments is NOT the scheduled run (changed 2026-08-08). It used to
+	# be, matching nas-maint, and the same keystroke therefore did nothing
+	# on six nights in seven and a full multi-GB capture on the seventh --
+	# unpredictable to whoever typed it, and its most common response was
+	# silence. The scheduled entrypoint now has an explicit verb and the unit
+	# names it; see nas-backup.service's ExecStart.
+	#
+	# Exit 2, not 0, and this is the load-bearing part: the ONLY caller of the
+	# bare form was that ExecStart line. If the script is ever deployed
+	# without the matching unit, a bare invocation that exited 0 after
+	# printing help would report SUCCESS to systemd and the backup would
+	# silently never run again. Exiting nonzero makes that mismatch fail
+	# loudly on the first window instead of hiding until someone needs a
+	# restore.
+	if [ $# -eq 0 ]; then
+		echo "nas-backup: no command given" >&2
+		cmd_help >&2
+		exit 2
+	fi
+
+	cmd="$1"; shift
+	case "$cmd" in
+		help|-h|--help) cmd_help ;;
+		scheduled-run)
+			# What nas-backup.service's ExecStart invokes. Not for manual
+			# use: it decides for itself whether anything is owed, so a hand
+			# run does nothing on most days. Use `run --force` to start a
+			# capture deliberately.
+			do_scheduled_run
+			exit $?
+			;;
+		status) cmd_status ;;
+		run)
+			if [ "${1:-}" = "--force" ]; then
+				# Requirement 0, mirroring nas-maint's own cmd_run
+				# comment verbatim: "run --force must not reach the
+				# systemctl start below either." Checked here, not just
+				# inside do_scheduled_run, so a bad clock never even
+				# drops the flag file or starts the service.
+				if ! clock_synced; then
+					echo "nas-backup run: clock is not NTP-synchronized; refusing to record state" >&2
+					exit 1
+				fi
+				# Flag consumed by do_scheduled_run to bypass the owed
+				# check -- without it, the started service would just
+				# re-run the same compute_owed gate and silently no-op
+				# whenever the anchor genuinely wasn't due (see
+				# do_scheduled_run's own comment for the bug this fixes).
+				compute_owed
+				echo "nas-backup run --force: starting now; $(force_coverage_text)"
+				mkdir -p "$STATE_DIR"
+				: > "$FORCE_FLAG_FILE"
+				# Flag must exist BEFORE the start (the service reads it
+				# at startup), but a failed start must not leave it armed
+				# for the 03:00 timer to fire days later (BUG-060) -- the
+				# consumer's 1h expiry is the backstop, this is the fast
+				# path.
+				if ! "$SYSTEMCTL" start nas-backup.service; then
+					rm -f "$FORCE_FLAG_FILE"
+					echo "nas-backup run --force: systemctl start FAILED -- nothing started, force flag removed" >&2
+					exit 1
+				fi
+			else
+				cmd_run
+			fi
+			;;
+		suspend) cmd_suspend "${1:-}" ;;
+		skip) cmd_skip ;;
+		tier3-sync) cmd_tier3_sync ;;
+		tier3-health) cmd_tier3_health ;;
+		tier3-eject) cmd_tier3_eject ;;
+		restore-list) cmd_restore_list "${1:-}" ;;
+		restore-file) cmd_restore_file "$@" ;;
+		snapshot-hook) cmd_snapshot_hook ;;
+		*)
+			echo "nas-backup: unknown command: $cmd" >&2
+			cmd_help >&2
+			exit 2
+			;;
+	esac
+}
+
+main "$@"

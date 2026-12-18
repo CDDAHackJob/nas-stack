@@ -1,0 +1,109 @@
+#!/bin/sh
+# install -- copy the nas-stack tree's files to their install paths.
+#
+#   tools/install [--dry-run]
+#
+# The repo's usr/, etc/ and opt/ mirror the install paths. Each file whose
+# installed copy differs is installed (mode 0755 if it starts with #!,
+# else 0644, owner root); the file it replaces is kept first as
+# <file>.bak.<UTC date> (nas-doctor's undeclared-file pass skips those).
+# Files equal to the installed copy are left alone.
+#
+# A file ending in .in is a template: it installs without the suffix, each
+# @NAME@ replaced by NAME's value from $NAS_SITE/values (NAME=value lines).
+#
+# It ONLY copies. It never restarts or reloads a service, never reloads a
+# module and never runs dkms or systemctl: those are done by hand afterwards
+# (a beadaDRM change ends with a physical replug of the panel).
+#
+# It refuses to run, naming the file, when any site file is missing or
+# empty, and it never writes the site directory (NAS_SITE, default
+# /etc/nas-stack/site). NAS_ROOT (default /) redirects the install for
+# tests.
+
+set -eu
+me=install
+dry=0
+case ${1:-} in
+--dry-run) dry=1 ;;
+'') ;;
+*) echo "usage: tools/install [--dry-run]" >&2; exit 2 ;;
+esac
+
+top=$(cd "$(dirname "$0")/.." && pwd)
+site=${NAS_SITE:-/etc/nas-stack/site}
+root=${NAS_ROOT:-/}
+root=${root%/}
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+
+# Every site file the installed stack reads. values is read here only.
+for f in conn-whitelist.conf nvme-disks admin-user doctor-manifest values; do
+	if [ ! -s "$site/$f" ]; then
+		echo "$me: $site/$f missing or empty -- refusing (see site.example/)" >&2
+		exit 1
+	fi
+done
+
+# value NAME: NAME's value from the values file; refuses when absent.
+value() {
+	v=$(awk -v n="$1" 'index($0, n "=") == 1 { print substr($0, length(n) + 2); f = 1; exit }
+		END { exit !f }' "$site/values") || {
+		echo "$me: $site/values has no $1= line -- refusing" >&2
+		exit 1
+	}
+	printf '%s' "$v"
+}
+
+# render SRC OUT: template SRC with every @NAME@ filled in, written to OUT.
+render() {
+	cp "$1" "$2"
+	for n in $(grep -o '@[A-Z][A-Z0-9_]*@' "$1" | sort -u | tr -d @); do
+		v=$(value "$n")
+		# Through the environment: awk -v would expand backslashes in v.
+		K="@$n@" V="$v" awk '{
+			k = ENVIRON["K"]; v = ENVIRON["V"]; out = ""; s = $0
+			while ((i = index(s, k)) > 0) { out = out substr(s, 1, i - 1) v; s = substr(s, i + length(k)) }
+			print out s
+		}' "$2" > "$2.r" && mv "$2.r" "$2"
+	done
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+cd "$top"
+
+# Every template's values are checked before anything is copied, so a
+# missing value refuses the whole install instead of half of it.
+for t in $(find usr etc opt -type f -name '*.in'); do
+	for n in $(grep -o '@[A-Z][A-Z0-9_]*@' "$t" | sort -u | tr -d @); do
+		value "$n" >/dev/null
+	done
+done
+
+find usr etc opt -type f | sort | while IFS= read -r rel; do
+	src=$rel
+	dest=$root/$rel
+	case $rel in
+	*.in)
+		dest=$root/${rel%.in}
+		render "$rel" "$tmp/rendered"
+		src=$tmp/rendered
+		;;
+	esac
+	# Mode from content, not the checkout's executable bit (a clone
+	# through Windows or SMB can lose it): a #! script is 0755.
+	if [ "$(head -c 2 "$src")" = '#!' ]; then mode=0755; else mode=0644; fi
+	if [ -f "$dest" ] && cmp -s "$src" "$dest"; then
+		continue
+	fi
+	echo "$dest"
+	[ "$dry" -eq 1 ] && continue
+	mkdir -p "$(dirname "$dest")"
+	[ -e "$dest" ] && cp -p "$dest" "$dest.bak.$stamp"
+	install -o root -g root -m "$mode" "$src" "$dest.new.$$"
+	mv -f "$dest.new.$$" "$dest"
+done
+
+[ "$dry" -eq 1 ] && echo "$me: dry run -- nothing written" >&2
+echo "$me: copied only. Reload, restart, dkms and the panel replug are by hand." >&2

@@ -1,0 +1,29 @@
+[Unit]
+Description=Nightly candidate window for the weekly NAS OS backup (script decides what is owed)
+[Timer]
+# 03:30, NOT 03:00 -- nas-maint.timer owns 03:00, and nas-maint takes
+# its whole-run lock first thing on every invocation, no-op nights
+# included. This script only try-locks that lock (flock -n, never waits),
+# so starting in the same second loses the race and defers EVERY owed
+# night until the late tolerance lapses. 30 min clears nas-maint's
+# no-op run (seconds to ~1 min); a real scrub or long test still defers
+# the backup to the next night, by design. Still after the Friday 03:00
+# anchor, clear of the 02:00 DST gap and the 00:00 logrotate.
+# Persistent=true catch-up after a boot can still start both units
+# together; a lost race there defers to the next 03:30 within tolerance.
+#
+# Fires NIGHTLY, not just Friday -- the same nightly-window pattern as
+# nas-maint.timer, and for the same reason: the script's compute_owed
+# logic has a 1-day-early/3-day-late tolerance window around the
+# Friday anchor specifically so a missed or failed attempt gets a real
+# retry chance. A Friday-only timer would defeat that entirely -- if
+# Friday's run failed, there'd be no next opportunity until literally
+# next Friday, well past the 3-day late-tolerance. Firing nightly costs
+# nothing on the common no-op night (compute_owed is cheap date
+# arithmetic, no real I/O) -- the expensive work still only runs within
+# the narrow Friday-anchored window either way.
+OnCalendar=*-*-* 03:30:00
+Persistent=true
+AccuracySec=1min
+[Install]
+WantedBy=timers.target

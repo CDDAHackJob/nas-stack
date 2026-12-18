@@ -1,0 +1,18 @@
+# /etc/systemd/system/nas-events-smart.timer
+[Unit]
+Description=Run the SMART health-events feeder periodically
+# EXPECTED_FEEDERS['smart'] = 1800s max-staleness (poll.lua). OnCalendar fires
+# on a fixed wall-clock 5-min grid (independent of run duration -- same
+# reasoning as the zpool timer's OnCalendar choice over OnUnitActiveSec), so
+# spacing stays a true 300s -> 6 beats within the 1800s window, double the
+# >=3x liveness contract, with headroom for a slow cycle (8 drives x one
+# `smartctl -n standby` call each, worst case all awake).
+After=time-sync.target
+
+[Timer]
+OnBootSec=120s
+OnCalendar=*:0/5
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
