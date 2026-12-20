@@ -1,0 +1,13 @@
+[Unit]
+Description=Run the GUI fast export every minute
+# A fixed wall-clock 60 s grid, as nas-events-zpool.timer: the 1 min
+# AccuracySec default would let a run slip a whole period.
+After=time-sync.target
+
+[Timer]
+OnBootSec=90s
+OnCalendar=*:*:00
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

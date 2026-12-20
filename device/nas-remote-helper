@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""nas-remote-helper -- the NAS status GUI on a laptop or phone.
+
+Serves the same static GUI bundle as nas-web on 127.0.0.1 of this device
+and maps a fixed request ID to a fixed ssh argv; no request text ever
+reaches argv. The NAS side is the nas-remote gate on port 2223.
+
+    nas-remote-helper [--port N] [--no-browser]
+
+Files (made at enrolment, see the operator manual), all in
+~/.config/nas-gui/: ssh_config (rendered from device/ssh_config.in),
+known_hosts (the pinned NAS key), id_ed25519 (this device's key), www/
+(the GUI bundle).
+
+Route: before each word, a TCP connect to the LAN address (2 s); if it
+succeeds the word goes via `nas-lan`, else via `nas-wg`. One ssh call per
+word, never a retry: ssh exits 255 on any ssh error, including a refused
+login or a connection dropped after `queued`.
+
+Auth: Host must be exactly 127.0.0.1:<port>. The static bundle needs no
+token; /api/* needs the X-Nas-Token header (a random secret made at start,
+passed once in the launch URL fragment). POST needs Origin exactly
+http://127.0.0.1:<port>.
+
+Live view: GET /api/live answers from one long `watch` session (the gate
+streams live.json, a clock frame and the export files as they change).
+Only /api/live starts it, never a wait in a request handler: the first
+call after idle starts a reader thread and answers 503 connecting. The
+thread runs the LAN probe and `ssh ... watch`, keeps the latest bytes of
+each file, and for live.json the box epoch of the clock frame before it
+plus this device's monotonic receive time, so
+
+    age = (box epoch at send - record ts) + (now - receive time)
+
+compares no clocks across machines. The stream stops when no /api/live
+came for 20 s, no frame for 25 s (the gate's keepalive comes every 10 s),
+at the gate's cap, when ssh exits, or on a frame that parses wrong (bad
+header, over 1 MiB, a `busy` line); ssh is killed, and the next /api/live
+restarts it after 5 s. One stream at most; it never takes SSH_LOCK, so a
+press never waits on it. The last record is kept across a restart and
+answered with its rising age; 503 connecting only before the first live
+frame since start, 503 busy after the gate's `busy`, 503 no data when the
+box has no live.json. /api/snapshot answers from the stream while it holds
+all three export files, else makes its one-shot get-all call.
+
+With NAS_HELPER_TEST_ROOT set, ssh is not run: argv goes to ROOT/argv.log
+and output comes from ROOT/cmd/<alias>_<word> (a ROOT/cmd/<alias>_<word>.255
+file makes the call exit 255); NAS_HELPER_TEST_LAN=up|down replaces the
+TCP probe. For `watch` the argv goes to ROOT/watch-argv.log and the reader
+runs ROOT/watch-cmd in place of ssh, with the same pipes;
+NAS_HELPER_TEST_SECOND sets the length of one second for the 20 s, 25 s
+and 5 s timings.
+"""
+
+import base64
+import hmac
+import json
+import os
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+TEST_ROOT = os.environ.get("NAS_HELPER_TEST_ROOT", "")
+CONF_DIR = os.environ.get("NAS_GUI_DIR") or os.path.expanduser("~/.config/nas-gui")
+SSH_CONFIG = os.path.join(CONF_DIR, "ssh_config")
+WWW = os.path.join(CONF_DIR, "www")
+LAN_PORT = 2223
+
+# Fixed request IDs to fixed gate words.
+WORDS = {"snapshot": "get-all", "scrub-queue": "scrub-queue", "short-queue": "short-queue",
+         "scrub-now": "scrub-now", "short-now": "short-now", "backup-now": "backup-now"}
+STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
+          "/index.html": ("index.html", "text/html; charset=utf-8"),
+          "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+          "/app.css": ("app.css", "text/css; charset=utf-8"),
+          "/iosevka-nas-regular.woff2": ("iosevka-nas-regular.woff2", "font/woff2"),
+          "/iosevka-nas-bold.woff2": ("iosevka-nas-bold.woff2", "font/woff2"),
+          "/OFL.txt": ("OFL.txt", "text/plain; charset=utf-8")}
+HEADERS = (("X-Frame-Options", "DENY"),
+           ("Content-Security-Policy",
+            "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'; "
+            "base-uri 'none'; form-action 'none'"),
+           ("X-Content-Type-Options", "nosniff"),
+           ("Referrer-Policy", "no-referrer"),
+           ("Cache-Control", "no-store"))
+SSH_LOCK = threading.Lock()    # one connection at a time
+
+
+def lan_host():
+    """The HostName of `Host nas-lan` in the rendered ssh_config."""
+    cur = None
+    with open(SSH_CONFIG, encoding="utf-8") as f:
+        for line in f:
+            w = line.split()
+            if len(w) >= 2 and w[0].lower() == "host":
+                cur = w[1]
+            elif len(w) >= 2 and w[0].lower() == "hostname" and cur == "nas-lan":
+                return w[1]
+    raise SystemExit("nas-remote-helper: no nas-lan HostName in " + SSH_CONFIG)
+
+
+def lan_up(host):
+    if TEST_ROOT:
+        return os.environ.get("NAS_HELPER_TEST_LAN") == "up"
+    try:
+        socket.create_connection((host, LAN_PORT), timeout=2).close()
+        return True
+    except OSError:
+        return False
+
+
+def ssh(word):
+    """(exit status, stdout) of one ssh call, chosen route, no retry."""
+    alias = "nas-lan" if lan_up(SERVER.lan) else "nas-wg"
+    argv = ["ssh", "-F", SSH_CONFIG, alias, word]
+    if TEST_ROOT:
+        with open(os.path.join(TEST_ROOT, "argv.log"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(argv) + "\n")
+        base = os.path.join(TEST_ROOT, "cmd", alias + "_" + word)
+        if os.path.exists(base + ".255"):
+            return 255, b""
+        try:
+            with open(base, "rb") as f:
+                return 0, f.read()
+        except OSError:
+            return 255, b""
+    try:
+        r = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=60)
+    except (subprocess.TimeoutExpired, OSError):
+        return 255, b""
+    return r.returncode, r.stdout
+
+
+def parse_all(data):
+    """get-all stream: "<name> <length>\\n" then that many bytes, three times."""
+    out, i = {}, 0
+    for _ in range(3):
+        nl = data.index(b"\n", i)
+        name, length = data[i:nl].decode("ascii").split(" ")
+        n = int(length)
+        out[name] = data[nl + 1:nl + 1 + n]
+        if len(out[name]) != n:
+            raise ValueError("short read")
+        i = nl + 1 + n
+    return out
+
+
+def snap_from(parts):
+    def js(b):
+        return json.loads(b) if b else None
+    return {"export": js(parts.get("export.json")), "last_action": js(parts.get("last-action.json")),
+            "panel": base64.b64encode(parts["panel.png"]).decode("ascii")
+            if parts.get("panel.png") else None}
+
+
+def snapshot():
+    parts = STREAM.files()
+    if parts is not None:
+        try:
+            return snap_from(parts)
+        except (ValueError, UnicodeDecodeError):
+            pass
+    with SSH_LOCK:
+        rc, data = ssh(WORDS["snapshot"])
+    if rc != 0:
+        return None
+    try:
+        return snap_from(parse_all(data))
+    except (ValueError, KeyError, UnicodeDecodeError):
+        return None
+
+
+def test_second():
+    if TEST_ROOT and os.environ.get("NAS_HELPER_TEST_SECOND"):
+        return float(os.environ["NAS_HELPER_TEST_SECOND"])
+    return 1.0
+
+
+FRAME_HEAD = re.compile(rb"^([a-z][a-z.-]{0,31}) (\d{1,8})$")
+FRAME_MAX = 1024 * 1024
+EXPORT_FILES = ("export.json", "panel.png", "last-action.json")
+
+
+class Stream:
+    """The one `watch` session and what it last delivered."""
+
+    def __init__(self):
+        sec = test_second()
+        self.idle, self.deadline, self.backoff = 20 * sec, 25 * sec, 5 * sec
+        self.tick = min(1.0, sec)
+        self.lock = threading.Lock()
+        self.running = False
+        self.last_call = 0.0
+        self.ended = -1e9
+        self.last_frame = 0.0
+        self.busy = False
+        self.parts = {}
+        self.live_data = None       # bytes of the last live.json frame
+        self.live_epoch = None      # box epoch of the clock frame before it
+        self.live_recv = None       # monotonic receive time
+        self.clock = None
+
+    def touch(self):
+        """Called by /api/live: start the reader if idle and past backoff."""
+        now = time.monotonic()
+        with self.lock:
+            self.last_call = now
+            if self.running or now - self.ended < self.backoff:
+                return
+            self.running = True
+            self.parts = {}
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def files(self):
+        with self.lock:
+            if self.running and all(n in self.parts for n in EXPORT_FILES):
+                return dict(self.parts)
+        return None
+
+    def live(self):
+        """(code, body) for /api/live."""
+        with self.lock:
+            if self.busy:
+                return 503, {"state": "busy"}
+            if self.live_data is None:
+                return 503, {"state": "connecting"}
+            if self.live_data == b"":
+                return 503, {"state": "no data"}
+            data, epoch, recv = self.live_data, self.live_epoch, self.live_recv
+        try:
+            rec = json.loads(data)
+            ts = float(rec["ts"])
+        except (ValueError, KeyError, TypeError):
+            return 503, {"state": "no data"}
+        age = (epoch - ts if epoch is not None else 0.0) + (time.monotonic() - recv)
+        return 200, {"record": rec, "age": round(age, 1)}
+
+    def run(self):
+        proc = None
+        try:
+            alias = "nas-lan" if lan_up(SERVER.lan) else "nas-wg"
+            argv = ["ssh", "-F", SSH_CONFIG, alias, "watch"]
+            if TEST_ROOT:
+                with open(os.path.join(TEST_ROOT, "watch-argv.log"), "a", encoding="utf-8") as f:
+                    f.write(json.dumps(argv) + "\n")
+                argv = [os.path.join(TEST_ROOT, "watch-cmd")]
+            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL)
+            self.watch(proc)
+        except OSError:
+            pass
+        finally:
+            if proc is not None:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+            with self.lock:
+                self.running = False
+                self.ended = time.monotonic()
+
+    def watch(self, proc):
+        """Watchdog: a pump thread does blocking reads (portable: select()
+        takes no pipes on Windows); this loop ends the stream on idle, on
+        the read deadline, or when the pump stops, by killing ssh, which
+        also ends a read blocked in the pump."""
+        self.last_frame = time.monotonic()
+        pump = threading.Thread(target=self.read, args=(proc,), daemon=True)
+        pump.start()
+        while pump.is_alive():
+            pump.join(self.tick)
+            now = time.monotonic()
+            with self.lock:
+                idle = now - self.last_call
+                quiet = now - self.last_frame
+            if idle > self.idle or quiet > self.deadline:
+                break
+        if proc.poll() is None:
+            proc.kill()
+        pump.join(5)
+
+    def read(self, proc):
+        """Parse frames until EOF or a bad frame (then return)."""
+        buf = b""
+        while True:
+            try:
+                chunk = proc.stdout.read1(65536)
+            except (OSError, ValueError):
+                return
+            if not chunk:
+                return                  # ssh exited (cap, network, refusal, kill)
+            buf += chunk
+            while True:
+                nl = buf.find(b"\n")
+                if nl < 0:
+                    if len(buf) > 64:
+                        return          # no header line where one belongs
+                    break
+                head = buf[:nl]
+                if head == b"busy":
+                    with self.lock:
+                        self.busy = True
+                    return
+                m = FRAME_HEAD.match(head)
+                if not m or int(m.group(2)) > FRAME_MAX:
+                    return
+                n = int(m.group(2))
+                if len(buf) < nl + 1 + n:
+                    break
+                data, buf = buf[nl + 1:nl + 1 + n], buf[nl + 1 + n:]
+                self.frame(m.group(1).decode(), data, time.monotonic())
+
+    def frame(self, name, data, recv):
+        with self.lock:
+            self.last_frame = recv
+            self.busy = False
+            if name == "clock":
+                try:
+                    self.clock = float(data)
+                except ValueError:
+                    self.clock = None
+            elif name == "live.json":
+                self.live_data, self.live_epoch, self.live_recv = data, self.clock, recv
+            elif name in EXPORT_FILES:
+                self.parts[name] = data
+
+
+STREAM = None
+
+
+def press(rid):
+    with SSH_LOCK:
+        rc, data = ssh(WORDS[rid])
+    if rc != 0:
+        return "error"
+    reply = data.decode("ascii", "replace").strip()
+    return reply if reply in ("queued", "busy") else "error"
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "nas-remote-helper"
+    sys_version = ""
+    protocol_version = "HTTP/1.0"
+    timeout = 10
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def reply(self, code, body=b"", ctype="text/plain; charset=utf-8"):
+        self.send_response(code)
+        for k, v in HEADERS:
+            self.send_header(k, v)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def host_ok(self):
+        return self.headers.get("Host") == "127.0.0.1:%d" % self.server.server_address[1]
+
+    def token_ok(self):
+        return hmac.compare_digest(self.headers.get("X-Nas-Token", "").encode(),
+                                   self.server.secret.encode())
+
+    def do_GET(self):
+        if not self.host_ok():
+            return self.reply(403, b"bad host\n")
+        path = self.path.split("?", 1)[0]
+        if path in STATIC:
+            name, ctype = STATIC[path]
+            try:
+                with open(os.path.join(WWW, name), "rb") as f:
+                    return self.reply(200, f.read(), ctype)
+            except OSError:
+                return self.reply(404, b"not found\n")
+        if path not in ("/api/snapshot", "/api/live"):
+            return self.reply(404, b"not found\n")
+        if not self.token_ok():
+            return self.reply(403, b"bad token\n")
+        if path == "/api/live":
+            STREAM.touch()
+            code, body = STREAM.live()
+            return self.reply(code, json.dumps(body).encode(), "application/json")
+        snap = snapshot()
+        if snap is None:
+            return self.reply(502, b"cannot reach the NAS\n")
+        return self.reply(200, json.dumps(snap).encode(), "application/json")
+
+    def do_POST(self):
+        if not self.host_ok():
+            return self.reply(403, b"bad host\n")
+        if self.headers.get("Origin") != "http://127.0.0.1:%d" % self.server.server_address[1]:
+            return self.reply(403, b"bad origin\n")
+        if not self.token_ok():
+            return self.reply(403, b"bad token\n")
+        path = self.path.split("?", 1)[0]
+        rid = path[len("/api/press/"):] if path.startswith("/api/press/") else ""
+        if rid not in WORDS or rid == "snapshot":
+            return self.reply(404, b"not found\n")
+        return self.reply(200, json.dumps({"reply": press(rid)}).encode(), "application/json")
+
+    def do_PUT(self):
+        return self.reply(405)
+
+    do_DELETE = do_PATCH = do_OPTIONS = do_HEAD = do_PUT
+
+
+class Server(HTTPServer):
+    pass
+
+
+SERVER = None
+
+
+def main():
+    global SERVER, STREAM
+    STREAM = Stream()
+    port, browser = 0, True
+    args = sys.argv[1:]
+    while args:
+        a = args.pop(0)
+        if a == "--port" and args:
+            port = int(args.pop(0))
+        elif a == "--no-browser":
+            browser = False
+        else:
+            print(__doc__.split("\n\n")[2], file=sys.stderr)
+            return 2
+    SERVER = Server(("127.0.0.1", port), Handler)
+    SERVER.secret = os.environ.get("NAS_HELPER_TEST_SECRET") if TEST_ROOT else None
+    SERVER.secret = SERVER.secret or secrets.token_urlsafe(32)
+    SERVER.lan = lan_host()
+    url = "http://127.0.0.1:%d/#token=%s" % (SERVER.server_address[1], SERVER.secret)
+    print("open: " + url, flush=True)
+    if browser:
+        webbrowser.open(url)
+    SERVER.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

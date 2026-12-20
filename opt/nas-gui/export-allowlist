@@ -1,0 +1,188 @@
+# nas-export allowlist: the only fields that leave the box.
+#
+# Not on this list = never exported. Every value is checked against its
+# type before export.json is written:
+#   int:LO..HI  num:LO..HI   a number in bounds, else the field is dropped
+#   intornull:LO..HI         the same, or null
+#   str:N                    text, control characters stripped, cut to N
+#   enum:a|b|c               one of the listed words, else dropped
+#   bool
+# Field paths: '.' for keys, '[]' for list items, '*' for any key of a
+# map, '.' alone for the section value itself.
+#
+# A new field is added here only after it is reviewed for remote
+# exposure, as every new panel element is (conky-panel skill).
+#
+# section     field                         source         type
+written       .                             exporter       int:0..4102444800
+ts            .                             poll           int:0..4102444800
+events_unacked .                            poll           int:0..100000000
+oversize      .                             exporter       bool
+sources       *.ok                          exporter       bool
+sources       *.since                       exporter       intornull:0..4102444800
+
+network       conn_in.rows[].proto          poll           enum:T|U
+network       conn_in.rows[].lport          poll           int:0..65535
+network       conn_in.rows[].raddr          poll           str:64
+network       conn_in.rows[].rport          poll           int:0..65535
+network       conn_in.rows[].cat            poll           enum:unknown|trusted|mine|internet|ups|zpool|git
+network       conn_in.more                  poll           int:0..100000000
+network       conn_out.rows[].proto         poll           enum:T|U
+network       conn_out.rows[].lport         poll           int:0..65535
+network       conn_out.rows[].raddr         poll           str:64
+network       conn_out.rows[].rport         poll           int:0..65535
+network       conn_out.rows[].cat           poll           enum:unknown|trusted|mine|internet|ups|zpool|git
+network       conn_out.more                 poll           int:0..100000000
+network       wg_handshake                  wg             int:0..4102444800
+network       f2b.*                         f2b_JAIL       int:0..100000000
+
+backups       as_of                         exporter       int:0..4102444800
+backups       status[]                      backup         str:200
+backups       datasets[].name               snapshots      str:128
+backups       datasets[].snaps[].name       snapshots      str:128
+backups       datasets[].snaps[].creation   snapshots      int:0..4102444800
+backups       datasets[].snaps[].used       snapshots      int:0..1000000000000000000
+backups       datasets[].snaps[].referenced snapshots      int:0..1000000000000000000
+backups       more                          snapshots      int:0..100000000
+
+maintenance   status[]                      maint          str:200
+maintenance   owed                          maint          str:200
+maintenance   forced[]                      maint          enum:short|scrub|long
+maintenance   next_window                   exporter       int:0..4102444800
+maintenance   window_running                maint_running  bool
+maintenance   scan                          scan           str:200
+
+events        lines[].ts                    events         int:0..4102444800
+events        lines[].sev                   events         enum:1|2|3
+events        lines[].src                   events         str:32
+events        lines[].msg                   events         str:300
+events        lines[].unacked               events         bool
+events        more                          events         int:0..100000000
+
+power         status                        ups            str:32
+power         charge                        ups            num:0..100
+power         runtime                       ups            num:0..1000000
+power         load                          ups            num:0..1000
+power         voltage                       ups            num:0..1000
+power         armed                         ups_gate       bool
+power         cap                           ups_gate       int:0..86400
+
+buttons       preview.*                     preview        enum:allowed|counter|night|now-window|thu-fri|queue-night|backup-window|ntp|in-progress|unit-failed|scan|suspended|maint-suspended|owed|pool|scrub-recent|scrub-duration|backup-recent
+buttons       next_press                    last_accepted  int:0..4102444800
+
+drives        as_of                         exporter       int:0..4102444800
+drives        rows[].bay                    poll           enum:hdd1|hdd2|hdd3|hdd4|hdd5|hdd6|hdd7|hdd8
+drives        rows[].empty                  poll           bool
+drives        rows[].model                  poll           str:64
+drives        rows[].serial                 poll           str:32
+drives        rows[].byid                   poll           str:128
+drives        rows[].alltime                poll           num:-60..200
+drives        rows[].temp                   smart_state    int:-60..200
+drives        rows[].realloc                smart_state    int:0..100000000000
+drives        rows[].pending                smart_state    int:0..100000000000
+drives        rows[].uncorr                 smart_state    int:0..100000000000
+drives        rows[].ruc                    smart_state    int:0..100000000000
+drives        rows[].last_test              smart_state    str:64
+drives        rows[].long_date              smart_state    int:0..4102444800
+drives        rows[].poh                    smartctl_BAY   int:0..10000000
+drives        rows[].log[].num              smartctl_BAY   int:1..64
+drives        rows[].log[].type             smartctl_BAY   str:32
+drives        rows[].log[].status           smartctl_BAY   str:64
+drives        rows[].log[].remaining        smartctl_BAY   str:8
+drives        rows[].log[].life             smartctl_BAY   int:0..65535
+drives        rows[].smart_since            smartctl_BAY   intornull:0..4102444800
+
+pool          as_of                         exporter       int:0..4102444800
+pool          size                          zpool_list     int:0..10000000000000000000
+pool          alloc                         zpool_list     int:0..10000000000000000000
+pool          free                          zpool_list     int:0..10000000000000000000
+pool          frag                          zpool_list     int:0..100
+pool          cap                           zpool_list     int:0..100
+pool          health                        zpool_list     enum:ONLINE|DEGRADED|FAULTED|OFFLINE|UNAVAIL|REMOVED|SUSPENDED
+pool          vdevs[].depth                 zpool_status   int:0..8
+pool          vdevs[].name                  zpool_status   str:128
+pool          vdevs[].state                 zpool_status   str:16
+pool          vdevs[].read                  zpool_status   int:0..1000000000000000
+pool          vdevs[].write                 zpool_status   int:0..1000000000000000
+pool          vdevs[].cksum                 zpool_status   int:0..1000000000000000
+pool          datasets[].name               zfs_list       str:128
+pool          datasets[].used               zfs_list       int:0..10000000000000000000
+pool          datasets[].avail              zfs_list       int:0..10000000000000000000
+pool          datasets[].ratio              zfs_list       num:0..1000
+
+health        as_of                         exporter       int:0..4102444800
+health        rows[].group                  doctor         str:64
+health        rows[].status                 doctor         enum:OK|FAIL|UNKNOWN
+health        rows[].item                   doctor         str:96
+health        rows[].detail                 doctor         str:200
+health        summary                       doctor         str:120
+
+# poll.lua's live record (/run/nas-live/live.json), filtered as
+# {"live": record} against this section ONLY (allowlist.py): nas-web's
+# /api/live and the gate's `watch` frames. What the panel shows, which the
+# exported panel image already shows. lua.<getter> is the panel getter's
+# value, conky.<name> a conky built-in (poll.lua LIVE_CONKY), rings.<graph>[]
+# its history. Every field is named; a '*' stands only for a getter's
+# argument (a core, drive, dataset or direction), never for a new value.
+live          ts                            poll           int:0..4102444800
+live          seq                           poll           int:0..1000000000000000
+live          lua.pool_state                poll           str:32
+live          lua.pool_state_sub            poll           str:64
+live          lua.pool_state_zone           poll           int:-1..3
+live          lua.zone.*                    poll           int:-1..3
+live          lua.usage.*                   poll           num:0..100
+live          lua.usage_text.*              poll           str:8
+live          lua.temp.*                    poll           num:-60..200
+live          lua.temp_text.*               poll           str:8
+live          lua.fs_pct.*                  poll           num:0..100
+live          lua.fs_pctf.*                 poll           str:12
+live          lua.events_zone               poll           int:-1..3
+live          lua.events_text               poll           str:8
+live          lua.maint_scrub               poll           str:32
+live          lua.maint_scrub_zone          poll           int:-1..3
+live          lua.maint_dskchk              poll           str:32
+live          lua.maint_dskchk_zone         poll           int:-1..3
+live          lua.backup_last               poll           str:32
+live          lua.backup_last_zone          poll           int:-1..3
+live          lua.zpool_zone                poll           int:-1..3
+live          lua.zpool_bar                 poll           num:0..150
+live          lua.zpool.capacity            poll           str:16
+live          lua.zpool.alloc               poll           str:16
+live          lua.zpool.size                poll           str:16
+live          lua.ds_zone.*                 poll           int:-1..3
+live          lua.ds_pct.*                  poll           str:8
+live          lua.ds_alloc.*                poll           str:8
+live          lua.pool_read_bps             poll           num:0..1000000000000000
+live          lua.pool_write_bps            poll           num:0..1000000000000000
+live          lua.pool_read_rate            poll           str:16
+live          lua.pool_write_rate           poll           str:16
+live          lua.conn_count.*              poll           int:0..100000000
+live          lua.conn_more.*               poll           str:24
+live          lua.conn_line.*[]             poll           str:80
+live          lua.conn_cat.*[]              poll           int:0..6
+live          lua.maint_next_label          poll           str:32
+live          lua.maint_next_body           poll           str:64
+live          conky.cpu                     conky          str:8
+live          conky.mem                     conky          str:16
+live          conky.memmax                  conky          str:16
+live          conky.memperc                 conky          str:8
+live          conky.swap                    conky          str:16
+live          conky.swapmax                 conky          str:16
+live          conky.swapperc                conky          str:8
+live          conky.downspeed               conky          str:16
+live          conky.upspeed                 conky          str:16
+live          conky.downspeedf              conky          str:16
+live          conky.upspeedf                conky          str:16
+live          conky.time_hm                 conky          str:8
+live          conky.time_month              conky          str:16
+live          conky.time_day                conky          str:4
+live          conky.time_year               conky          str:8
+live          rings.cpu[]                   conky          num:0..100
+live          rings.mem[]                   conky          num:0..100
+live          rings.down[]                  conky          num:0..1000000000000000
+live          rings.up[]                    conky          num:0..1000000000000000
+live          rings.pool_read[]             poll           num:0..1000000000000000
+live          rings.pool_write[]            poll           num:0..1000000000000000
+live          fan                           fanctl         int:-1..3
+live          drives[].zone                 poll           int:-1..3
+live          drives[].label                poll           str:16

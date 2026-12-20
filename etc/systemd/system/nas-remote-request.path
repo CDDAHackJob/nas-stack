@@ -1,0 +1,16 @@
+[Unit]
+Description=Watch the GUI button spools
+# DirectoryNotEmpty is re-checked when the handler stops, so an entry that
+# lands mid-drain is still handled (PathChanged/PathModified events during
+# a run are lost). The spool dirs come from tmpfiles (nas-gui.conf).
+After=systemd-tmpfiles-setup.service
+
+[Path]
+DirectoryNotEmpty=/run/nas-spool/web
+DirectoryNotEmpty=/run/nas-spool/remote
+Unit=nas-remote-request.service
+TriggerLimitIntervalSec=10s
+TriggerLimitBurst=100
+
+[Install]
+WantedBy=paths.target

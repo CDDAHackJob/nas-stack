@@ -16,7 +16,8 @@
 # T4d, T5b, T5e and T6; a copy whose import step always imports fails T1; a
 # copy without the BUG-058 findmnt guard fails T5, T5b, T7 and T7b; a
 # copy that imports even with NAS_TIER3_DEVICE set fails T8; a copy
-# that always prints the rescue-boot hint fails T4e.
+# that always prints the rescue-boot hint fails T4e; a run whose
+# boot-disk lookup fails (an lsblk fake printing nothing) fails T3e.
 set -u
 # Repo-relative default: the tree mirrors the install paths, so this finds
 # the checkout's script, or /usr/local/bin's once installed.
@@ -51,11 +52,21 @@ case "$1" in
 esac
 exit 0
 EOF
+# Asked by mountpoint, findmnt names the boot disk's partitions (the
+# partition-table step's lookup); otherwise it is the BUG-058 mount check.
 cat > "$R/bin/findmnt" <<'EOF'
 #!/bin/sh
+case "$*" in
+	*"--mountpoint /boot/efi"*) echo /dev/nvme1n1p1; exit 0 ;;
+	*"--mountpoint /"*) echo /dev/nvme1n1p2; exit 0 ;;
+esac
 echo "$*" >> "$T3R/findmnt.log"
 [ "$F_MOUNTED" = yes ]
 EOF
+printf '#!/bin/sh\necho nvme1n1\n' > "$R/bin/lsblk"
+mknod "$R/dev/nvme1n1" b 7 251 || exit 1
+mkdir -p "$R/by-id"
+ln -s "$R/dev/nvme1n1" "$R/by-id/nvme-MODEL_SERA"
 cat > "$R/bin/smartctl" <<'EOF'
 #!/bin/sh
 echo "$*" >> "$T3R/smartctl.log"
@@ -89,9 +100,12 @@ unset NAS_TIER3_DEVICE
 export T3R=$R NAS_ZPOOL=$R/bin/zpool NAS_ZFS=$R/bin/zfs NAS_FINDMNT=$R/bin/findmnt \
   NAS_SMARTCTL=$R/bin/smartctl NAS_AGE=$R/bin/age NAS_SGDISK=$R/bin/sgdisk \
   NAS_STTY=$R/bin/stty NAS_TIER3_LINK=$LINK NAS_TIER3_MOUNT=$R/mnt \
-  NAS_EVENTS_LOG=$R/events.log NAS_TIER3_POOL=$POOL_NAME
+  NAS_EVENTS_LOG=$R/events.log NAS_TIER3_POOL=$POOL_NAME \
+  NAS_BACKUP_STATE_DIR=$R/state NAS_LSBLK=$R/bin/lsblk NAS_DEV_DIR=$R/dev \
+  NAS_BYID_DIR=$R/by-id
 for v in NAS_ZPOOL NAS_ZFS NAS_FINDMNT NAS_SMARTCTL NAS_AGE NAS_SGDISK NAS_STTY \
-         NAS_TIER3_LINK NAS_TIER3_MOUNT NAS_EVENTS_LOG; do
+         NAS_TIER3_LINK NAS_TIER3_MOUNT NAS_EVENTS_LOG NAS_BACKUP_STATE_DIR \
+         NAS_LSBLK NAS_DEV_DIR NAS_BYID_DIR; do
 	eval "val=\${$v:-}"
 	case "$val" in
 		"$R"/*) ;;
@@ -136,6 +150,7 @@ check T3 1 "$(n_import)" "exactly one import"
 check T3b "import -d $R/dev/sdz3 -R $R/mnt $POOL_NAME" "$(grep '^import' "$R/zpool.log" 2>/dev/null)" "import reads only the resolved device"
 check T3c 0 "$(cnt '(^| )-f( |$)' "$R/zpool.log")" "never forced"
 check T3d 1 "$(has "imported $POOL_NAME at $R/mnt -- run tier3-eject before unplugging")" "reminder printed"
+check T3e 0 "$(cat "$R/rc")" "and the sync completes"
 
 # ---------- T4: import refused, another system ----------
 reset; Z_IMPORT=foreign; run tier3-health

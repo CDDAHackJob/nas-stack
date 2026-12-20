@@ -1,0 +1,93 @@
+#!/usr/bin/python3 -I
+"""nas-gui -- the NAS status GUI window on the box (GTK3 + WebKit2).
+
+Run as the desktop user. Opens nas-web (127.0.0.1:NAS_WEB_PORT from
+/etc/nas-stack/gui.conf) in an 800x530 window, passing the client secret
+(~/.config/nas-gui/secret, 0600, a copy of /etc/nas-web/secret made at
+install; root, who can read /etc/nas-web/secret, needs no copy) once in
+the launch URL fragment; the page keeps it in
+sessionStorage and sends it as X-Nas-Token. No SSH path reaches nas-web.
+"""
+
+import os
+import stat
+import sys
+from urllib.parse import quote
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("WebKit2", "4.0")
+from gi.repository import Gtk, WebKit2  # noqa: E402
+
+CONF = "/etc/nas-stack/gui.conf"
+SECRET = os.path.expanduser("~/.config/nas-gui/secret")
+ROOT_SECRET = "/etc/nas-web/secret"
+WIDTH, HEIGHT = 800, 530
+
+
+def port():
+    with open(CONF, encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("NAS_WEB_PORT="):
+                return int(line.split("=", 1)[1])
+    raise SystemExit("nas-gui: no NAS_WEB_PORT in " + CONF)
+
+
+def secret():
+    """The user's copy, or (for root, who can read it) nas-web's own."""
+    path = SECRET if os.path.exists(SECRET) or not os.access(ROOT_SECRET, os.R_OK) \
+        else ROOT_SECRET
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        raise SystemExit("nas-gui: no secret: %s is missing (a 0600 copy of %s)"
+                         % (SECRET, ROOT_SECRET))
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        raise SystemExit("nas-gui: %s must be mode 0600" % path)
+    with open(path, encoding="ascii") as f:
+        return f.read().strip()
+
+
+def fail(msg):
+    """Launched from a menu there is no terminal: show the error too."""
+    print(msg, file=sys.stderr)
+    d = Gtk.MessageDialog(message_type=Gtk.MessageType.ERROR,
+                          buttons=Gtk.ButtonsType.CLOSE, text="NAS status")
+    d.format_secondary_text(msg)
+    d.run()
+    return 1
+
+
+def main():
+    try:
+        url = "http://127.0.0.1:%d/#token=%s" % (port(), quote(secret(), safe=""))
+    except (SystemExit, OSError, ValueError) as e:
+        return fail(str(e))
+    win = Gtk.Window(title="NAS status")
+    win.set_default_size(WIDTH, HEIGHT)
+    win.connect("destroy", Gtk.main_quit)
+    settings = WebKit2.Settings()
+    settings.set_property("enable-developer-extras", False)
+    settings.set_property("javascript-can-open-windows-automatically", False)
+    view = WebKit2.WebView.new_with_settings(settings)
+
+    def decide(_view, decision, kind):
+        # Stay on nas-web: any navigation elsewhere is refused.
+        if kind == WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
+            uri = decision.get_navigation_action().get_request().get_uri()
+            if not uri.startswith("http://127.0.0.1:%d/" % port()):
+                decision.ignore()
+                return True
+        return False
+
+    view.connect("decide-policy", decide)
+    view.load_uri(url)
+    win.add(view)
+    win.show_all()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

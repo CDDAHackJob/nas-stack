@@ -125,12 +125,14 @@ LONG_RETRY_MAX=1
 
 CORRUPT_FUTURE_SLACK=$((24 * HOUR))
 
-# Absolute run bound -- MUST match the unit's TimeoutStartSec. Provisional
+# Absolute run bound -- MUST match the unit's RuntimeMaxSec. Provisional
 # (47h) per the spec; used here only to gate whether a long retry can fit.
-TIMEOUT_START_SEC=$((47 * 3600))
+RUN_MAX_SEC=$((47 * 3600))
 
 POLL_INTERVAL="${NAS_POLL_INTERVAL:-60}"     # seconds; a cache read of `zpool status`/`smartctl -c`
-STALL_CYCLES=30      # ~30 min of no percent-remaining movement = a stall
+STALL_CYCLES=30      # floor of the stall limit, in polls (see wait_for_drives)
+LONG_NOMINAL_MAX_MIN=928   # slowest pool drive's Extended test, verified; the
+                           # stall limit's fallback when no -c read gave one
 
 STATE_VERSION=2
 
@@ -487,6 +489,7 @@ load_state_fresh() {
 		SHORT_ANCHOR_TS=-1; SHORT_DISP="seeded"; SHORT_SUSPEND_UNTIL=0; SHORT_FORCED=0; SHORT_FAIL_COUNT=0
 		SCRUB_ANCHOR_TS=-1; SCRUB_DISP="seeded"; SCRUB_SUSPEND_UNTIL=0; SCRUB_FORCED=0; SCRUB_FAIL_COUNT=0
 		LONG_ANCHOR_TS=-1; LONG_DISP="seeded"; LONG_SUSPEND_UNTIL=0; LONG_FORCED=0; LONG_FAIL_COUNT=0
+		SHORT_FAIL_ANCHOR=0; SCRUB_FAIL_ANCHOR=0; LONG_FAIL_ANCHOR=0
 		DSKCHK_ESCALATED_TS=0
 		LONG_DRIVE_COUNT=0
 		RUN_STARTED=""
@@ -524,6 +527,12 @@ load_state_fresh() {
 	LONG_SUSPEND_UNTIL="$(guard_suspend "$(get_key long_suspend_until 0)" "$now")"
 	LONG_FORCED="$(guard_numeric "$(get_key long_forced 0)" 0)"
 	LONG_FAIL_COUNT="$(guard_numeric "$(get_key long_fail_count 0)" 0)"
+	# The anchor the fail count belongs to (the cap is per anchor). Absent
+	# in a file written before these keys existed: 0, which matches no
+	# anchor, so an old count never caps a task.
+	SHORT_FAIL_ANCHOR="$(guard_numeric "$(get_key short_fail_anchor 0)" 0)"
+	SCRUB_FAIL_ANCHOR="$(guard_numeric "$(get_key scrub_fail_anchor 0)" 0)"
+	LONG_FAIL_ANCHOR="$(guard_numeric "$(get_key long_fail_anchor 0)" 0)"
 	DSKCHK_ESCALATED_TS="$(guard_backward "$(get_key dskchk_escalated_ts 0)" "$now" 0)"
 	LONG_DRIVE_COUNT="$(guard_numeric "$(get_key long_drive_count 0)" 0)"
 	rs="$(get_key run_started "")"
@@ -535,12 +544,14 @@ task_disp()      { case "$1" in short) echo "$SHORT_DISP" ;; scrub) echo "$SCRUB
 task_suspend()   { case "$1" in short) echo "$SHORT_SUSPEND_UNTIL" ;; scrub) echo "$SCRUB_SUSPEND_UNTIL" ;; long) echo "$LONG_SUSPEND_UNTIL" ;; esac; }
 task_forced()    { case "$1" in short) echo "$SHORT_FORCED" ;; scrub) echo "$SCRUB_FORCED" ;; long) echo "$LONG_FORCED" ;; esac; }
 task_failcount() { case "$1" in short) echo "$SHORT_FAIL_COUNT" ;; scrub) echo "$SCRUB_FAIL_COUNT" ;; long) echo "$LONG_FAIL_COUNT" ;; esac; }
+task_failanchor(){ case "$1" in short) echo "$SHORT_FAIL_ANCHOR" ;; scrub) echo "$SCRUB_FAIL_ANCHOR" ;; long) echo "$LONG_FAIL_ANCHOR" ;; esac; }
 
 set_task_anchor()   { case "$1" in short) SHORT_ANCHOR_TS="$2" ;; scrub) SCRUB_ANCHOR_TS="$2" ;; long) LONG_ANCHOR_TS="$2" ;; esac; }
 set_task_disp()     { case "$1" in short) SHORT_DISP="$2" ;; scrub) SCRUB_DISP="$2" ;; long) LONG_DISP="$2" ;; esac; }
 set_task_suspend()  { case "$1" in short) SHORT_SUSPEND_UNTIL="$2" ;; scrub) SCRUB_SUSPEND_UNTIL="$2" ;; long) LONG_SUSPEND_UNTIL="$2" ;; esac; }
 set_task_forced()   { case "$1" in short) SHORT_FORCED="$2" ;; scrub) SCRUB_FORCED="$2" ;; long) LONG_FORCED="$2" ;; esac; }
 set_task_failcount(){ case "$1" in short) SHORT_FAIL_COUNT="$2" ;; scrub) SCRUB_FAIL_COUNT="$2" ;; long) LONG_FAIL_COUNT="$2" ;; esac; }
+set_task_failanchor(){ case "$1" in short) SHORT_FAIL_ANCHOR="$2" ;; scrub) SCRUB_FAIL_ANCHOR="$2" ;; long) LONG_FAIL_ANCHOR="$2" ;; esac; }
 
 build_state_content() {
 	printf 'version: %s\n' "$STATE_VERSION"
@@ -560,6 +571,9 @@ build_state_content() {
 	printf 'long_suspend_until: %s\n' "$LONG_SUSPEND_UNTIL"
 	printf 'long_forced: %s\n' "$LONG_FORCED"
 	printf 'long_fail_count: %s\n' "$LONG_FAIL_COUNT"
+	printf 'short_fail_anchor: %s\n' "$SHORT_FAIL_ANCHOR"
+	printf 'scrub_fail_anchor: %s\n' "$SCRUB_FAIL_ANCHOR"
+	printf 'long_fail_anchor: %s\n' "$LONG_FAIL_ANCHOR"
 	printf 'dskchk_escalated_ts: %s\n' "$DSKCHK_ESCALATED_TS"
 	printf 'long_drive_count: %s\n' "$LONG_DRIVE_COUNT"
 	if [ -n "${RUN_STARTED:-}" ]; then
@@ -750,6 +764,7 @@ bootstrap() {
 	SHORT_SUSPEND_UNTIL=0; SCRUB_SUSPEND_UNTIL=0; LONG_SUSPEND_UNTIL=0
 	SHORT_FORCED=0; SCRUB_FORCED=0; LONG_FORCED=0
 	SHORT_FAIL_COUNT=0; SCRUB_FAIL_COUNT=0; LONG_FAIL_COUNT=0
+	SHORT_FAIL_ANCHOR=0; SCRUB_FAIL_ANCHOR=0; LONG_FAIL_ANCHOR=0
 	DSKCHK_ESCALATED_TS=0
 	# Seed EVERY baseline the owed computation compares against, not only the
 	# anchors above. Left at 0, the hazard-3 gate reads "0 drives before, N now"
@@ -909,12 +924,23 @@ hazard2_escalation_check() {
 newest_selftest_row() {
 	printf '%s\n' "$1" | awk '
 		/^# *[0-9]+ / || /^ *[0-9]+ /{
-			# ATA log fixed-width columns (verified against smartctl.8):
-			#   Num  Test_Description    Status                  Remaining  LifeTime(hours)  LBA_of_first_error
+			# ATA log columns. Status starts at column 26 and is printed
+			# 29 wide by smartctl 7.4, wider than its 24-wide header:
+			#   # 1  Short offline       Completed without error       00%     17411         -
+			# So Status runs from column 26 to the Remaining field
+			# (spaces, digits, "%"); no status text contains a "%".
 			line = $0
 			desc = substr(line, 6, 20); gsub(/^[ \t]+|[ \t]+$/, "", desc)
-			stat = substr(line, 26, 24); gsub(/^[ \t]+|[ \t]+$/, "", stat)
-			rest = substr(line, 50); gsub(/^[ \t]+|[ \t]+$/, "", rest)
+			tail = substr(line, 26)
+			if (match(tail, / +[0-9]+%/)) {
+				stat = substr(tail, 1, RSTART - 1)
+				rest = substr(tail, RSTART)
+			} else {
+				stat = substr(line, 26, 24)
+				rest = substr(line, 50)
+			}
+			gsub(/^[ \t]+|[ \t]+$/, "", stat)
+			gsub(/^[ \t]+|[ \t]+$/, "", rest)
 			print desc "|" stat "|" rest
 			exit
 		}
@@ -1001,8 +1027,16 @@ is_failure_status() {
 
 # Scrub reconciliation: newest completed scrub time from `zpool history
 # -i`. Prints an epoch, or empty if none found / zpool unavailable.
+# OpenZFS logs a scan by function number, not by name:
+#   2026-12-13.00:24:02 [txg:N] scan setup func=1 mintxg=0 maxtxg=N
+#   2026-12-13.00:25:27 [txg:N] scan done errors=0
+# func=1 is a scrub, func=2 a resilver. A cancelled scan logs
+# `scan cancelled` instead of `scan done`, so it is never credited.
 last_completed_scrub_epoch() {
 	$TIMEOUT_BIN 30 "$ZPOOL" history -i "$POOL" 2>/dev/null | awk '
+		/scan setup func=1( |$)/ { in_scrub=1; next }
+		/scan setup func=/ { in_scrub=0; next }
+		/scan cancelled/ { in_scrub=0; next }
 		/scan setup.*scrub|scrub setup/ { in_scrub=1 }
 		/scan setup.*resilver|resilver setup/ { in_scrub=0 }
 		/scan done|scrub.*with [0-9]+ errors on/ {
@@ -1059,6 +1093,30 @@ oldest_long_completion_epoch() {
 			if (n_want > 0 && n_have == n_want && oldest != "") print oldest
 		}
 	' "$FEED_SMART_STATE" 2>/dev/null
+}
+
+# Hazard 3 (scoped -- see the BUILDER'S NOTE above): returns 0 when $1 is
+# inside the long anchor's own tolerance window and the enumerated drive
+# count differs from the count recorded at the last satisfied long run.
+# Sets LDC_CUR to the current count. Outside the window it is always 1,
+# which is what keeps it from being a due-based trigger.
+long_drive_count_changed() {
+	ldc_now="$1"
+	LDC_CUR=0
+	ldc_cand="$(candidate_anchor_for long "$ldc_now")"
+	[ "$ldc_now" -ge "$ldc_cand" ] && [ "$ldc_now" -le "$((ldc_cand + LONG_LATE_D * DAY))" ] || return 1
+	ldc_drv="$(list_drives || true)"
+	[ -n "$ldc_drv" ] && LDC_CUR="$(printf '%s\n' "$ldc_drv" | grep -c .)"
+	# An absent/zero baseline means UNKNOWN, never CHANGED. Bootstrap seeds
+	# it, so 0 should not occur -- but seeding can come up empty if
+	# enumeration fails at first run, and a state-version upgrade can
+	# introduce the field into an existing file. Both must decline to force
+	# work: a false fire costs ~15h of self-tests across 8 drives,
+	# a missed fire delays one long test by one quarter.
+	# A zero CURRENT count is equally untrustworthy -- that is a failed
+	# enumeration, not an empty bay.
+	[ "$LONG_DRIVE_COUNT" -gt 0 ] && [ "$LDC_CUR" -gt 0 ] \
+		&& [ "$LDC_CUR" -ne "$LONG_DRIVE_COUNT" ]
 }
 
 # reconcile_and_compute_owed sets: OWED_SHORT, OWED_SCRUB, OWED_LONG (0/1),
@@ -1160,32 +1218,35 @@ reconcile_and_compute_owed() {
 	# never off-cycle. Gating on the window is what keeps this from being
 	# the forbidden due-based trigger: outside the window it is silently
 	# a no-op, exactly like any other unowed task. ---
-	long_late=$((LONG_LATE_D * DAY))
-	if [ "$now" -ge "$LONG_CANDIDATE" ] && [ "$now" -le "$((LONG_CANDIDATE + long_late))" ]; then
-		cur_count=0
-		drv="$(list_drives || true)"
-		[ -n "$drv" ] && cur_count="$(printf '%s\n' "$drv" | grep -c .)"
-		# An absent/zero baseline means UNKNOWN, never CHANGED. Bootstrap seeds
-		# it, so 0 should not occur -- but seeding can come up empty if
-		# enumeration fails at first run, and a state-version upgrade can
-		# introduce the field into an existing file. Both must decline to force
-		# work: a false fire costs ~15h of self-tests across 8 drives,
-		# a missed fire delays one long test by one quarter.
-		# A zero CURRENT count is equally untrustworthy -- that is a failed
-		# enumeration, not an empty bay.
-		if [ "$LONG_DRIVE_COUNT" -gt 0 ] && [ "$cur_count" -gt 0 ] \
-			&& [ "$cur_count" -ne "$LONG_DRIVE_COUNT" ]; then
+	# A suspend or a skip of long holds against this gate too: both are
+	# deliberate operator declines, and forced still overrides them.
+	if long_drive_count_changed "$now"; then
+		if [ "$(task_forced long)" -eq 1 ]; then
+			:
+		elif [ "$(task_suspend long)" -gt "$now" ]; then
+			:
+		elif [ "$LONG_ANCHOR_TS" -ge "$LONG_CANDIDATE" ] && [ "$LONG_DISP" = "skipped" ]; then
+			:
+		else
 			OWED_LONG=1
-			OWED_REASON="drive count changed: $cur_count, baseline $LONG_DRIVE_COUNT"
+			OWED_REASON="drive count changed: $LDC_CUR, baseline $LONG_DRIVE_COUNT"
 		fi
 	fi
 
 	# --- 0.7 cross-night retry cap: a capped task is not auto-owed.
-	# forced overrides the cap (operator can always force). ---
+	# The cap is per anchor: failures recorded against an earlier anchor
+	# never cap this one. forced overrides the cap (operator can always
+	# force). ---
 	for t in short scrub long; do
 		fc="$(task_failcount "$t")"
 		fo="$(task_forced "$t")"
-		if [ "$fc" -ge "$RETRY_CAP" ] && [ "$fo" -ne 1 ]; then
+		case "$t" in
+			short) candidate="$SHORT_CANDIDATE" ;;
+			scrub) candidate="$SCRUB_CANDIDATE" ;;
+			long)  candidate="$LONG_CANDIDATE" ;;
+		esac
+		if [ "$fc" -ge "$RETRY_CAP" ] && [ "$fo" -ne 1 ] \
+			&& [ "$(task_failanchor "$t")" -eq "$candidate" ]; then
 			case "$t" in short) OWED_SHORT=0 ;; scrub) OWED_SCRUB=0 ;; long) OWED_LONG=0 ;; esac
 		fi
 	done
@@ -1371,9 +1432,21 @@ newly_deferred() {
 # Wrinkle #1 retry classification helpers
 # ---------------------------------------------------------------------
 
-# $1 = pre-test snapshot sig, $2 = post-wait row "desc|status|rest"
+# $1 = pre-test snapshot sig, $2 = post-wait row "desc|status|rest",
+# $3 = the phase's test type (short|long), $4 = the drive's flag.
+# Pre-state $1 is a real signature, "-" (the log was read and had no rows)
+# or "U" (unknown: the pre-read could not be done). U can never be PASS: the
+# newest row would be last quarter's, and comparing it against nothing is the
+# BUG-046 false PASS. Flag S (our test) or T (a test found running) = the
+# stall rule ended the wait while the drive was still running: whatever its
+# log says, that run did not finish.
+# The row's test type must match the phase: a long phase needs an Extended
+# row; a short phase takes Short or Extended (a completed long test is a
+# superset, the replacement rule mark_task_result applies).
 classify_result() {
-	pre="$1"; row="$2"
+	pre="$1"; row="$2"; ctype="${3:-}"; cflag="${4:-}"
+	[ "$pre" = U ] && { echo "INCOMPLETE"; return; }
+	case "$cflag" in S|T) echo "INCOMPLETE"; return ;; esac
 	[ -z "$row" ] && { echo "INCOMPLETE"; return; }
 	desc="${row%%|*}"; rem="${row#*|}"; stat="${rem%%|*}"
 	sig="$(selftest_signature "$row")"
@@ -1381,6 +1454,10 @@ classify_result() {
 		echo "INCOMPLETE"   # stale PASS guard -- not fresh
 		return
 	fi
+	case "$ctype:$desc" in
+		long:Extended*|short:Short*|short:Extended*|:*) ;;
+		*) echo "INCOMPLETE"; return ;;
+	esac
 	if is_failure_status "$stat"; then echo "DEFINITIVE"; return; fi
 	if is_pass_status "$stat"; then echo "PASS"; return; fi
 	echo "INCOMPLETE"
@@ -1500,9 +1577,14 @@ mark_task_result() {
 		# retry model (fail -> count++ -> retry next night -> cap at
 		# RETRY_CAP) was dead code. Anchor deliberately NOT closed: the
 		# work is still owed until it succeeds or caps out.
+		# Consecutive failures on the SAME anchor (spec: "3 consecutive
+		# failed attempts on the same anchor"): a failure against a new
+		# anchor starts the count again.
 		fc="$(task_failcount "$task")"
+		[ "$(task_failanchor "$task")" -eq "$candidate" ] || fc=0
 		fc=$((fc + 1))
 		set_task_failcount "$task" "$fc"
+		set_task_failanchor "$task" "$candidate"
 		if [ "$fc" -eq "$RETRY_CAP" ]; then
 			# Cap engagement must be loud (the 0.7 gate silently stops
 			# owing a capped task): one event at the transition, so the
@@ -1516,12 +1598,10 @@ mark_task_result() {
 }
 
 # Epoch of the last COMPLETED scrub, parsed from the status scan line
-# ("scrub repaired ... on Mon Aug  4 19:33:55 2026"). Used to reconcile a
-# suspect scrub start by observation (BUG-001): a timeout-killed `zpool
-# scrub` may have reached the kernel and run anyway -- possibly to
-# completion before we ever look. Prints nothing on no-parse.
+# ("scrub repaired ... on Mon Aug  4 19:33:55 2026") of $1, the `zpool
+# status` text. Prints nothing on no-parse.
 last_scrub_end_epoch() {
-	line="$(zpool_status_text | grep -i 'scan:.*scrub repaired')" || return 1
+	line="$(printf '%s\n' "$1" | grep -i 'scan:.*scrub repaired')" || return 1
 	enddate="$(printf '%s' "$line" | sed -n 's/.* on \(.*\)$/\1/p')"
 	[ -n "$enddate" ] || return 1
 	date -d "$enddate" +%s 2>/dev/null
@@ -1529,10 +1609,18 @@ last_scrub_end_epoch() {
 
 # Scrub phase (step 3): issue, classify, poll to completion. Never -p/-s
 # except at operator request (handled elsewhere).
+#
+# Returns 0 = the scrub completed, 1 = a genuine failure (counted toward
+# the retry cap), 2 = not done and not a failure: a resilver took over,
+# or the operator suspended, skipped, paused or cancelled it. On 2,
+# SCRUB_STOP says which (operator|resilver).
 run_scrub_phase() {
 	echo "scrub" > "$CURRENT_PHASE_FILE" 2>/dev/null
 	scrub_phase_start="$(now_epoch)"
-	out="$($TIMEOUT_BIN 30 "$ZPOOL" scrub "$POOL" 2>&1)"
+	SCRUB_STOP=""
+	# Its own variable: scan_check and resilver_check in the poll loop below
+	# overwrite the global `out` with full `zpool status` text.
+	scrub_out="$($TIMEOUT_BIN 30 "$ZPOOL" scrub "$POOL" 2>&1)"
 	rc=$?
 	# start_suspect: rc says the issue command failed, but rc is NOT
 	# trustworthy here -- timeout's SIGTERM cannot pre-empt an ioctl that
@@ -1541,7 +1629,7 @@ run_scrub_phase() {
 	# the failure now; reconcile by observation after the poll loop.
 	start_suspect=0
 	if [ "$rc" -ne 0 ]; then
-		if printf '%s' "$out" | grep -qi 'currently scrubbing\|already in progress'; then
+		if printf '%s' "$scrub_out" | grep -qi 'currently scrubbing\|already in progress'; then
 			: # a scrub is already running -- observation reconciliation covers it
 		else
 			start_suspect=1
@@ -1565,6 +1653,7 @@ run_scrub_phase() {
 		if resilver_check; then
 			journal_log "scrub yielded to resilver"
 			rm -f "$CURRENT_PHASE_FILE" 2>/dev/null
+			SCRUB_STOP=resilver
 			return 2   # preempted, not our scrub's completion
 		fi
 		if newly_deferred scrub; then
@@ -1594,7 +1683,10 @@ run_scrub_phase() {
 				fi
 			fi
 			rm -f "$CURRENT_PHASE_FILE" 2>/dev/null
-			return 1
+			# A deliberate decline, never a failed attempt (spec wrinkle #4
+			# item 4): no fail count.
+			SCRUB_STOP=operator
+			return 2
 		fi
 		# TIMER_PLAN.md item 3 (the item 8 collision fix): re-parse BOTH
 		# min_pct and eta_epoch fresh every cycle for scrub -- unlike
@@ -1612,29 +1704,286 @@ run_scrub_phase() {
 		sleep "$POLL_INTERVAL"
 	done
 	rm -f "$CURRENT_PHASE_FILE" 2>/dev/null
-	# Suspect-start reconciliation (BUG-001/BUG-002/BUG-041 scrub side).
-	# Reaching here means no scan is running. If the issue command's rc was
-	# bad, ask the pool what actually happened rather than trusting rc: a
-	# completion stamped at-or-after this phase's start means the scrub ran
-	# fine despite the rc (BUG-001's exact observed case -- rc=124, scrub
-	# done in 1s). No fresh completion means it genuinely never started:
-	# say so with the rc and the timeout named (BUG-002's empty-field fix)
-	# and return failure so the caller does NOT mark the anchor satisfied
-	# (BUG-041 -- the old code fell through to `return 0` here).
-	if [ "$start_suspect" -eq 1 ]; then
-		end_ep="$(last_scrub_end_epoch || true)"
-		if [ -n "$end_ep" ] && [ "$end_ep" -ge $((scrub_phase_start - 60)) ]; then
+	# No scan is running. "Not in progress" is not "completed": a scrub
+	# paused or cancelled by hand, or discarded by a resilver, also ends
+	# the loop. Classify the status text that ended it (scan_check leaves
+	# it in `out`); the first match wins.
+	scan_line="$(printf '%s\n' "$out" | grep -m1 -i 'scan:' | sed 's/^[[:space:]]*//')"
+	# 1. A completion stamped at-or-after this phase's start. This also
+	# covers a bad issue rc on a scrub that ran anyway (BUG-001's observed
+	# case -- rc=124, scrub done in 1s).
+	end_ep="$(last_scrub_end_epoch "$out" || true)"
+	if [ -n "$end_ep" ] && [ "$end_ep" -ge $((scrub_phase_start - 60)) ]; then
+		if [ "$start_suspect" -eq 1 ]; then
 			journal_log "scrub issue rc=$rc was a false alarm -- pool reports completion at $end_ep, reconciled by observation"
+		fi
+		return 0
+	fi
+	# 2. The issue command failed and nothing completed: it never started
+	# (or never resumed a paused scrub). Name the rc and the timeout
+	# (BUG-002) and fail, so the anchor stays open and the count rises
+	# (BUG-041). Ahead of the paused case below: a resume that fails every
+	# night must be an event, never a silent deferral.
+	if [ "$start_suspect" -eq 1 ]; then
+		if [ "$rc" -eq 124 ]; then
+			log_event 2 "scrub could not start: zpool scrub killed by 30s timeout and the pool shows no scrub since phase start"
 		else
-			if [ "$rc" -eq 124 ]; then
-				log_event 2 "scrub could not start: zpool scrub killed by 30s timeout and the pool shows no scrub since phase start"
+			scrub_line="$(printf '%s\n' "$scrub_out" | head -n1)"
+			log_event 2 "scrub could not start (rc=$rc): ${scrub_line:-command produced no output}"
+		fi
+		return 1
+	fi
+	# 3-5. Stopped by the operator or a resilver: not a failed attempt.
+	# The anchor stays open; the next window's `zpool scrub` resumes a
+	# paused scrub or starts a new one.
+	case "$scan_line" in
+		*"scrub paused since"*)
+			journal_log "scrub paused by hand; anchor left open, the next window resumes it"
+			SCRUB_STOP=operator
+			return 2 ;;
+		*"scrub canceled on"*)
+			journal_log "scrub cancelled by hand; anchor left open, the next window starts a new scrub"
+			SCRUB_STOP=operator
+			return 2 ;;
+		*resilvered*)
+			journal_log "scrub discarded by a resilver; anchor left open"
+			SCRUB_STOP=resilver
+			return 2 ;;
+	esac
+	# 6. Nothing explains it.
+	log_event 2 "scrub phase ended with no completion record: ${scan_line:-no scan line in zpool status}"
+	return 1
+}
+
+# classify_finished <test_type> <list>: one `-l selftest` read per drive of
+# a WF_FINISHED-style list; prints the INCOMPLETE ones as "dev presig flag"
+# lines (the retry rounds' input). PASS needs no report; DEFINITIVE is
+# reported by the smart feeder at sev 3 (step 7), never duplicated here.
+# Runs in a command substitution: its publish/watchdog calls still reach
+# systemd and the active-record file, which is all they do.
+classify_finished() {
+	cf_type="$1"
+	OLDIFS=$IFS; IFS='
+'
+	for p in $2; do
+		[ -n "$p" ] || continue
+		notify_watchdog
+		publish_maint_active "$cf_type" "" "$PHASE_ETA_EPOCH"
+		dev="$(printf '%s' "$p" | cut -d' ' -f1)"
+		presig="$(printf '%s' "$p" | cut -d' ' -f2)"
+		flag="$(printf '%s' "$p" | cut -d' ' -f3)"
+		postout="$($TIMEOUT_BIN 20 "$SMARTCTL" -l selftest "$dev" 2>/dev/null)"
+		postrow="$(newest_selftest_row "$postout")"
+		cls="$(classify_result "$presig" "$postrow" "$cf_type" "$flag")"
+		[ "$cls" = "INCOMPLETE" ] && printf '%s %s %s\n' "$dev" "$presig" "$flag"
+	done
+	IFS=$OLDIFS
+}
+
+# Stop the tests this run started that are still pending (resilver or a new
+# deferral). F and U drives run tests we did not start: never aborted.
+wf_abort_all() {
+	OLDIFS=$IFS; IFS='
+'
+	for p in $WF_PENDING; do
+		[ -n "$p" ] || continue
+		[ "$(printf '%s' "$p" | cut -d' ' -f3)" = O ] || continue
+		[ "$(printf '%s' "$p" | cut -d' ' -f2)" = U ] && continue
+		dev="$(printf '%s' "$p" | cut -d' ' -f1)"
+		$TIMEOUT_BIN 20 "$SMARTCTL" -X "$dev" >/dev/null 2>&1 || true
+	done
+	IFS=$OLDIFS
+}
+
+# wait_for_drives <test_type>: the one wait loop, used by the first round of
+# a self-test phase and by every retry round. Waits on WF_PENDING ("dev
+# presig flag" lines, as run_selftest_phase queues them) and leaves every
+# drive that stopped running in WF_FINISHED. Returns 0, or 1 on a
+# deliberate abort (definite resilver, or a suspend/skip issued for this
+# task): the running tests are stopped with -X and the event logged.
+#
+# - A drive that stops being "in progress" moves to WF_FINISHED the cycle
+#   it is seen done; it is never dropped.
+# - An empty -c read (timeout, transient recovery) keeps the drive pending:
+#   unknown is not "done" (BUG-007).
+# - A U drive seen in progress is running a test we did not issue: it gets
+#   its pre-read now and flag F.
+# - Stall: no progress for max(STALL_CYCLES, 2 x M / 10) polls ends the
+#   wait. Progress = a drive finished, or a drive's remaining-% differs from
+#   its own last reading; an unreadable cycle is neither progress nor a
+#   reset, so a stuck drive whose -c alternates empty / in progress still
+#   reaches the limit. M is the largest advertised minutes of any test that
+#   may be running (the phase's own for O drives, Extended for F drives).
+#   Remaining-% moves in 10% steps (~90 min on a 928-min long test), so two
+#   steps of the slowest test is the shortest limit a healthy test cannot
+#   trip. M carries over in WF_M across the rounds of one phase; with no
+#   reading at all it falls back to LONG_NOMINAL_MAX_MIN for a long phase or
+#   any F drive, else to STALL_CYCLES. A drive still running at a stall goes
+#   to WF_FINISHED with flag S (our test) or T (a test found running).
+# - An abort (-X) stops only tests this run started (flag O with a real
+#   pre-read). A test found running (F) or never confirmed (U) is not ours:
+#   it is left running, as the entry check always promised.
+wait_for_drives() {
+	wf_type="$1"
+	WF_FINISHED=""
+	wf_stall=0
+	wf_known=""     # "dev pct" lines: the last remaining-% read per drive
+	while :; do
+		notify_watchdog
+
+		# Definite resilver only (rc 0): aborting running self-tests on an
+		# UNKNOWN (a mere status stall) would throw away hours of test
+		# progress for nothing. Unknown resolves next cycle.
+		if resilver_check; then
+			wf_abort_all
+			log_event 1 "resilver started, maintenance deferred"
+			return 1
+		fi
+
+		if newly_deferred "$wf_type"; then
+			wf_abort_all
+			susp="$(task_suspend "$wf_type")"
+			if [ "$susp" -gt "$(now_epoch)" ]; then
+				log_event 1 "$wf_type test aborted; suspended until $(fmt_date "$susp")"
 			else
-				log_event 2 "scrub could not start (rc=$rc): ${out:-command produced no output}"
+				nd="$(next_due_for "$wf_type" "$(now_epoch)")"
+				log_event 1 "$wf_type test aborted and skipped; next $wf_type due $(fmt_date "$nd")"
 			fi
 			return 1
 		fi
-	fi
-	return 0
+
+		wf_still=""
+		wf_any=0
+		wf_moved=0      # progress this cycle: a drive finished, or its % changed
+		wf_hasF=0
+		# Item 5: this cycle's min_pct is unreadable if ANY pending drive's
+		# -c read fails or confirms "in progress" without a %-remaining. Not
+		# sticky -- reset every cycle.
+		cyc_unreadable=0
+		cyc_max_remain=""
+		OLDIFS=$IFS; IFS='
+'
+		for p in $WF_PENDING; do
+			[ -n "$p" ] || continue
+			notify_watchdog   # per drive: each read below may take 20 s
+			dev="$(printf '%s' "$p" | cut -d' ' -f1)"
+			presig="$(printf '%s' "$p" | cut -d' ' -f2)"
+			flag="$(printf '%s' "$p" | cut -d' ' -f3)"
+			cout="$($TIMEOUT_BIN 20 "$SMARTCTL" -c "$dev" 2>/dev/null)"
+			if [ -z "$cout" ]; then
+				cyc_unreadable=1
+				wf_any=1
+				wf_still="$wf_still
+$p"
+				continue
+			fi
+			kind="$wf_type"
+			[ "$flag" = F ] && { kind=long; wf_hasF=1; }
+			m="$(smartctl_advertised_minutes "$cout" "$kind")"
+			[ -n "$m" ] && WF_M="$(update_max "$WF_M" "$m")"
+			if printf '%s' "$cout" | grep -qi 'in progress'; then
+				wf_any=1
+				if [ "$presig" = U ]; then
+					preout="$($TIMEOUT_BIN 20 "$SMARTCTL" -l selftest "$dev" 2>/dev/null)"
+					if [ -n "$preout" ]; then
+						prerow="$(newest_selftest_row "$preout")"
+						presig="-"
+						[ -n "$prerow" ] && presig="$(selftest_signature "$prerow")"
+					fi
+					flag=F
+					wf_hasF=1
+					p="$dev $presig $flag"
+					m="$(smartctl_advertised_minutes "$cout" long)"
+					[ -n "$m" ] && WF_M="$(update_max "$WF_M" "$m")"
+				fi
+				pct="$(printf '%s' "$cout" | grep -oE '[0-9]+% remaining|[0-9]+% of test remaining' | head -n1)"
+				wf_still="$wf_still
+$p"
+				pctnum="$(printf '%s' "$pct" | grep -oE '^[0-9]+')"
+				# Progress is judged per drive against its own last reading,
+				# so a cycle where a drive is unreadable neither counts as
+				# progress nor erases it (a flaky stuck drive alternating
+				# empty / in progress must still reach the stall limit).
+				wf_old="$(printf '%s\n' "$wf_known" | awk -v d="$dev" '$1 == d { print $2 }')"
+				if [ "$wf_old" != "${pctnum:-x}" ]; then
+					wf_moved=1
+					wf_known="$(printf '%s\n' "$wf_known" | awk -v d="$dev" '$1 != d && NF')
+$dev ${pctnum:-x}"
+				fi
+				if [ -z "$pctnum" ]; then
+					cyc_unreadable=1
+				else
+					cyc_max_remain="$(update_max "$cyc_max_remain" "$pctnum")"
+				fi
+			else
+				WF_FINISHED="$WF_FINISHED
+$p"
+				wf_moved=1
+			fi
+		done
+		IFS=$OLDIFS
+
+		if [ "$wf_any" -eq 0 ]; then
+			WF_PENDING=""
+			return 0
+		fi
+
+		# TIMER_PLAN.md item 1: min%-DONE across drives = 100 - the LARGEST
+		# %-remaining among this cycle's readable pending drives. Omit the
+		# field on any unreadable drive (item 5) rather than overstate.
+		cyc_min_pct=""
+		if [ "$cyc_unreadable" -eq 0 ] && [ -n "$cyc_max_remain" ]; then
+			# strip_lz: BUG-050d guard, as for PHASE_ETA_EPOCH.
+			cyc_min_pct=$((100 - $(strip_lz "$cyc_max_remain")))
+		fi
+		publish_maint_active "$wf_type" "$cyc_min_pct" "$PHASE_ETA_EPOCH"
+
+		wf_m="$WF_M"
+		if [ -z "$wf_m" ]; then
+			wf_m=0
+			{ [ "$wf_type" = long ] || [ "$wf_hasF" -eq 1 ]; } && wf_m=$LONG_NOMINAL_MAX_MIN
+		fi
+		wf_limit=$(( 2 * $(strip_lz "$wf_m") / 10 ))
+		[ "$wf_limit" -lt "$STALL_CYCLES" ] && wf_limit=$STALL_CYCLES
+
+		if [ "$wf_moved" -eq 1 ]; then
+			wf_stall=0
+		else
+			wf_stall=$((wf_stall + 1))
+		fi
+		if [ "$wf_stall" -ge "$wf_limit" ]; then
+			busy=0
+			iostat="$($TIMEOUT_BIN 15 "$ZPOOL" iostat "$POOL" 1 2 2>/dev/null | tail -n1)"
+			# BUG-018: empty output means `zpool iostat` ITSELF timed out,
+			# most likely on a busy pool. Unknown counts as busy.
+			if [ -z "$iostat" ] || ! printf '%s' "$iostat" | grep -qE '^\S+\s+\S+\s+\S+\s+\S+\s+0\s+0'; then
+				busy=1
+			fi
+			if [ "$busy" -eq 1 ]; then
+				log_event 2 "$wf_type test could not complete, pool busy"
+			else
+				journal_log "$wf_type test stalled with an idle pool -- possible stuck drive"
+			fi
+			# Drives still pending never finished their run: flag S (our
+			# test) or T (a test found running) makes them INCOMPLETE
+			# whatever their log shows, and keeps whose test it is.
+			OLDIFS=$IFS; IFS='
+'
+			for p in $wf_still; do
+				[ -n "$p" ] || continue
+				sflag=S
+				[ "$(printf '%s' "$p" | cut -d' ' -f3)" = F ] && sflag=T
+				WF_FINISHED="$WF_FINISHED
+$(printf '%s' "$p" | cut -d' ' -f1-2) $sflag"
+			done
+			IFS=$OLDIFS
+			WF_PENDING=""
+			return 0
+		fi
+
+		WF_PENDING="$wf_still"
+		sleep "$POLL_INTERVAL"
+	done
 }
 
 # Self-test phase (steps 4-6): $1 = short|long
@@ -1660,44 +2009,59 @@ run_selftest_phase() {
 	OLDIFS=$IFS; IFS='
 '
 	pending=""
-	deliberate_abort=0
 	# Half 2 ETA (item 6: "free for self-test"): MAX advertised duration
 	# across the drives we're about to track, in whole minutes. Same drive
 	# item 1's min%-done aggregation is expected to resolve to (the slowest
 	# rated drive) -- if they ever disagree, that's a bug per the doc.
 	phase_eta_min_max=""
 
+	# Each queued drive is "dev presig flag": presig as classify_result
+	# reads it (a signature, "-" or "U"), flag O = the phase's own test,
+	# F = a test found already running (not ours; it may be a long one).
 	for d in $drives; do
 		[ -n "$d" ] || continue
+		# per drive: up to three 20 s calls below (watchdog; BUG-053's 300 s
+		# active-record limit, e.g. right after a scrub phase)
+		notify_watchdog
+		publish_maint_active "$test_type" "" ""
 		cout="$($TIMEOUT_BIN 20 "$SMARTCTL" -c "$d" 2>/dev/null)"
 		d_min="$(smartctl_advertised_minutes "$cout" "$test_type")"
 		# BUG-045: an EMPTY -c read (20s timeout, transient error recovery)
-		# used to fall through this grep and reach the `-t` below -- which
-		# on ATA ABORTS any running test and starts a new one. The comment's
-		# own protected case (a reboot-resumed long test) was the victim: a
-		# 14h test at 90% thrown away because one status poll stalled.
-		# Unreadable = unknown, and unknown must never earn a destructive
-		# command: route to the retry machinery instead.
+		# used to fall through to the `-t` below. Unreadable = unknown, and
+		# unknown never earns a command: queue it as U (it can only pass
+		# after a retry round issues the test after a real pre-read).
 		if [ -z "$cout" ]; then
 			journal_log "$test_type phase: $d -c read empty/timed out -- NOT issuing -t (may already be testing); retry candidate"
 			pending="$pending
-$d - retry0"
+$d U O"
 			phase_eta_min_max="$(update_max "$phase_eta_min_max" "$d_min")"
 			continue
 		fi
 		if printf '%s' "$cout" | grep -qi 'self-test routine in progress\|in progress,'; then
-			# item 3: already testing (e.g. reboot-resumed) -- skip, never -t force
+			# Already testing (a reboot-resumed or hand-run test). Never
+			# -t over it (refused with exit 4 anyway; never -t force). Take
+			# its pre-read -- `-l selftest` changes nothing on the drive --
+			# and wait for it like any other drive, so its result is read
+			# and judged by type (a long counts for a short phase).
+			preout="$($TIMEOUT_BIN 20 "$SMARTCTL" -l selftest "$d" 2>/dev/null)"
+			presig=U
+			if [ -n "$preout" ]; then
+				prerow="$(newest_selftest_row "$preout")"
+				presig="-"
+				[ -n "$prerow" ] && presig="$(selftest_signature "$prerow")"
+			fi
+			journal_log "$test_type phase: $d already testing -- waiting for that test"
+			pending="$pending
+$d $presig F"
+			phase_eta_min_max="$(update_max "$phase_eta_min_max" "$(smartctl_advertised_minutes "$cout" long)")"
 			continue
 		fi
 		preout="$($TIMEOUT_BIN 20 "$SMARTCTL" -l selftest "$d" 2>/dev/null)"
-		# BUG-046: an empty pre-read (timeout) used to leave presig="-",
-		# which at classification time made the drive's OLD completed row
-		# (last quarter's) compare as "fresh" -> PASS for a test that was
-		# never issued. An unreadable log is unknown -- retry, don't issue.
+		# BUG-046: an unreadable log is unknown -- queue as U, don't issue.
 		if [ -z "$preout" ]; then
 			journal_log "$test_type phase: $d pre-test selftest-log read empty/timed out -- deferring issue; retry candidate"
 			pending="$pending
-$d - retry0"
+$d U O"
 			phase_eta_min_max="$(update_max "$phase_eta_min_max" "$d_min")"
 			continue
 		fi
@@ -1709,15 +2073,12 @@ $d - retry0"
 		trc=$?
 		bit012=$((trc & 7))
 		if [ "$bit012" -ne 0 ]; then
-			# did not issue -- INCOMPLETE / retry candidate, not a run failure
+			# did not issue -- its newest row stays equal to presig, so it
+			# classifies INCOMPLETE and goes to the retry rounds
 			journal_log "smartctl -t $test_type $d: did not issue (status=$trc): $tout"
-			pending="$pending
-$d $presig retry0"
-			phase_eta_min_max="$(update_max "$phase_eta_min_max" "$d_min")"
-			continue
 		fi
 		pending="$pending
-$d $presig 0"
+$d $presig O"
 		phase_eta_min_max="$(update_max "$phase_eta_min_max" "$d_min")"
 	done
 	IFS=$OLDIFS
@@ -1738,171 +2099,14 @@ $d $presig 0"
 	fi
 	publish_maint_active "$test_type" "" "$PHASE_ETA_EPOCH"
 
-	# Wait loop -- covers both short (~1 min) and long (~15.5 h nominal).
-	# NOTE: drives finish at different times (8 running in parallel almost
-	# never all land in the same poll cycle). A drive that stops being "in
-	# progress" is moved into $finished for classification below THE
-	# MOMENT it is observed done -- it must never simply be dropped from
-	# $pending, or every drive except whichever ones happen to still be
-	# running in the FINAL poll cycle silently never gets classified,
-	# retried, or counted (an earlier version of this loop had exactly
-	# that bug: it only reclassified whatever was left in $pending at
-	# loop-exit).
-	max_stall=$STALL_CYCLES
-	stall_counter=0
-	last_progress=""
-	finished=""
-	while :; do
-		notify_watchdog
-
-		# Definite resilver only (rc 0): aborting 8 running self-tests on
-		# an UNKNOWN (a mere status stall) would throw away hours of test
-		# progress for nothing. Unknown resolves next cycle.
-		if resilver_check; then
-			OLDIFS=$IFS; IFS='
-'
-			for p in $pending; do
-				[ -n "$p" ] || continue
-				dev="$(printf '%s' "$p" | cut -d' ' -f1)"
-				$TIMEOUT_BIN 20 "$SMARTCTL" -X "$dev" >/dev/null 2>&1 || true
-			done
-			IFS=$OLDIFS
-			log_event 1 "resilver started, maintenance deferred"
-			deliberate_abort=1
-			break
-		fi
-
-		if newly_deferred "$test_type"; then
-			OLDIFS=$IFS; IFS='
-'
-			for p in $pending; do
-				[ -n "$p" ] || continue
-				dev="$(printf '%s' "$p" | cut -d' ' -f1)"
-				$TIMEOUT_BIN 20 "$SMARTCTL" -X "$dev" >/dev/null 2>&1 || true
-			done
-			IFS=$OLDIFS
-			susp="$(task_suspend "$test_type")"
-			if [ "$susp" -gt "$(now_epoch)" ]; then
-				log_event 1 "$test_type test aborted; suspended until $(fmt_date "$susp")"
-			else
-				nd="$(next_due_for "$test_type" "$(now_epoch)")"
-				log_event 1 "$test_type test aborted and skipped; next $test_type due $(fmt_date "$nd")"
-			fi
-			deliberate_abort=1
-			break
-		fi
-
-		still_pending=""
-		any_running=0
-		progress_sample=""
-		# Item 5: this cycle's min_pct is unreadable if ANY pending drive's
-		# smartctl -c call fails/times out (no output) OR confirms "in
-		# progress" but the %-remaining regex finds no match. Not sticky --
-		# reset every cycle, so one bad read never latches.
-		cyc_unreadable=0
-		cyc_max_remain=""
-		OLDIFS=$IFS; IFS='
-'
-		for p in $pending; do
-			[ -n "$p" ] || continue
-			dev="$(printf '%s' "$p" | cut -d' ' -f1)"
-			presig="$(printf '%s' "$p" | cut -d' ' -f2)"
-			cout="$($TIMEOUT_BIN 20 "$SMARTCTL" -c "$dev" 2>/dev/null)"
-			# BUG-007: an empty -c read (timeout, transient recovery) used
-			# to fall through the grep below and route a still-testing
-			# drive into $finished -- where classification could reissue
-			# the test on a drive still running its original one.
-			# Unreadable = unknown = still pending; the next cycle
-			# resolves it.
-			if [ -z "$cout" ]; then
-				cyc_unreadable=1
-				any_running=1
-				still_pending="$still_pending
-$p"
-				continue
-			fi
-			if printf '%s' "$cout" | grep -qi 'in progress'; then
-				any_running=1
-				pct="$(printf '%s' "$cout" | grep -oE '[0-9]+% remaining|[0-9]+% of test remaining' | head -n1)"
-				progress_sample="$progress_sample $dev:$pct"
-				still_pending="$still_pending
-$p"
-				pctnum="$(printf '%s' "$pct" | grep -oE '^[0-9]+')"
-				if [ -z "$pctnum" ]; then
-					cyc_unreadable=1
-				else
-					cyc_max_remain="$(update_max "$cyc_max_remain" "$pctnum")"
-				fi
-			else
-				# this drive is done as of THIS cycle -- classify later,
-				# never dropped.
-				finished="$finished
-$p"
-			fi
-		done
-		IFS=$OLDIFS
-
-		if [ "$any_running" -eq 0 ]; then
-			pending=""
-			break
-		fi
-
-		# TIMER_PLAN.md item 1: min%-DONE across drives = 100 - the LARGEST
-		# %-remaining among this cycle's readable pending drives (the
-		# slowest drive to finish is the true "all done" fraction; smartctl
-		# -c reports remaining%, not done%, per the facts -- 0xF9 = 90%
-		# REMAINING). Omit the whole field on any unreadable drive (item 5)
-		# rather than average around it -- that would overstate progress.
-		cyc_min_pct=""
-		if [ "$cyc_unreadable" -eq 0 ] && [ -n "$cyc_max_remain" ]; then
-			# strip_lz: same BUG-050d guard as PHASE_ETA_EPOCH above.
-			cyc_min_pct=$((100 - $(strip_lz "$cyc_max_remain")))
-		fi
-		publish_maint_active "$test_type" "$cyc_min_pct" "$PHASE_ETA_EPOCH"
-
-		# progress-based stall detection (long test only; short is ~1
-		# min and needs none of this)
-		if [ "$test_type" = "long" ]; then
-			if [ "$progress_sample" = "$last_progress" ]; then
-				stall_counter=$((stall_counter + 1))
-			else
-				stall_counter=0
-				last_progress="$progress_sample"
-			fi
-			if [ "$stall_counter" -ge "$max_stall" ]; then
-				busy=0
-				iostat="$($TIMEOUT_BIN 15 "$ZPOOL" iostat "$POOL" 1 2 2>/dev/null | tail -n1)"
-				# BUG-018: empty output means `zpool iostat` ITSELF timed
-				# out -- and the condition most likely to cause that (a
-				# genuinely busy/slow pool) is exactly what the old code
-				# misclassified as "idle pool", routing the message to the
-				# less-visible journal-only channel. Unknown counts as busy.
-				if [ -z "$iostat" ] || ! printf '%s' "$iostat" | grep -qE '^\S+\s+\S+\s+\S+\s+\S+\s+0\s+0'; then
-					busy=1
-				fi
-				if [ "$busy" -eq 1 ]; then
-					log_event 2 "long test could not complete, pool busy"
-				else
-					journal_log "long test stalled with an idle pool -- possible stuck drive"
-				fi
-				# the drives still in $still_pending never produced a fresh
-				# terminal entry -- they are INCOMPLETE retry candidates,
-				# same as anything in $finished that classifies that way.
-				finished="$finished$still_pending"
-				pending=""
-				break
-			fi
-		fi
-
-		pending="$still_pending"
-		sleep "$POLL_INTERVAL"
-	done
-
-	if [ "$deliberate_abort" -eq 1 ]; then
+	WF_PENDING="$pending"
+	WF_M=""
+	if ! wait_for_drives "$test_type"; then
 		rm -f "$CURRENT_PHASE_FILE" 2>/dev/null
 		echo "DEFERRED"
 		return
 	fi
+	finished="$WF_FINISHED"
 
 	# Classify each drive; retry incompletes (wrinkle #1), bounded and
 	# never for a deliberately-aborted drive (none here, since a deliberate
@@ -1910,35 +2114,13 @@ $p"
 	retry_max=$SHORT_RETRY_MAX
 	[ "$test_type" = "long" ] && retry_max=$LONG_RETRY_MAX
 
-	# Classify every drive that finished (dev, pre-test-signature pairs) --
-	# ONE `-l selftest` read each (never polled in a loop; `-c` already
-	# did the polling). $pending is empty here by construction: every
-	# drive that stopped running was moved into $finished the moment it
-	# was observed done, whether that was mid-loop or at final exit.
-	incomplete_list=""
-	OLDIFS=$IFS; IFS='
-'
-	for p in $finished; do
-		[ -n "$p" ] || continue
-		dev="$(printf '%s' "$p" | cut -d' ' -f1)"
-		presig="$(printf '%s' "$p" | cut -d' ' -f2)"
-		postout="$($TIMEOUT_BIN 20 "$SMARTCTL" -l selftest "$dev" 2>/dev/null)"
-		postrow="$(newest_selftest_row "$postout")"
-		cls="$(classify_result "$presig" "$postrow")"
-		if [ "$cls" = "INCOMPLETE" ]; then
-			incomplete_list="$incomplete_list
-$dev $presig 0"
-		fi
-		# PASS needs no report; DEFINITIVE is reported by the smart feeder
-		# at sev 3 (step 7), never duplicated here.
-	done
-	IFS=$OLDIFS
+	incomplete_list="$(classify_finished "$test_type" "$finished")"
 
 	attempt=0
 	while [ -n "$(printf '%s' "$incomplete_list" | tr -d '[:space:]')" ] && [ "$attempt" -lt "$retry_max" ]; do
 		if [ "$test_type" = "long" ]; then
 			elapsed=$(( $(now_epoch) - RUN_START_EPOCH ))
-			remaining=$((TIMEOUT_START_SEC - elapsed))
+			remaining=$((RUN_MAX_SEC - elapsed))
 			[ "$remaining" -lt $((16 * 3600)) ] && break
 		fi
 		attempt=$((attempt + 1))
@@ -1948,14 +2130,22 @@ $dev $presig 0"
 '
 		for p in $incomplete_list; do
 			[ -n "$p" ] || continue
+			# BUG-053 / watchdog: up to three 20 s calls per drive here, so
+			# ping and publish per drive, never once per loop.
+			notify_watchdog
+			publish_maint_active "$test_type" "" "$PHASE_ETA_EPOCH"
 			dev="$(printf '%s' "$p" | cut -d' ' -f1)"
+			cout="$($TIMEOUT_BIN 20 "$SMARTCTL" -c "$dev" 2>/dev/null)"
+			# Unreadable = skip this round but CARRY the drive: a dropped
+			# drive would read as resolved.
+			if [ -z "$cout" ]; then
+				journal_log "$test_type retry: $dev -c read empty/timed out -- not reissuing this round"
+				retry_carry="$retry_carry
+$p"
+				continue
+			fi
 			preout="$($TIMEOUT_BIN 20 "$SMARTCTL" -l selftest "$dev" 2>/dev/null)"
-			# BUG-046 (retry-round instance): an empty pre-read leaves
-			# presig="-", making the drive's OLD completed row classify as
-			# a fresh PASS for a test never issued. Unreadable = skip this
-			# round, but CARRY the drive (a skipped drive must stay
-			# incomplete -- dropping it from the rebuild would silently
-			# read as resolved).
+			# BUG-046 (retry-round instance): no pre-read, no -t.
 			if [ -z "$preout" ]; then
 				journal_log "$test_type retry: $dev selftest-log read empty/timed out -- not reissuing this round"
 				retry_carry="$retry_carry
@@ -1964,51 +2154,41 @@ $p"
 			fi
 			prerow="$(newest_selftest_row "$preout")"
 			presig="-"; [ -n "$prerow" ] && presig="$(selftest_signature "$prerow")"
-			$TIMEOUT_BIN 20 "$SMARTCTL" -t "$test_type" "$dev" >/dev/null 2>&1
+			if printf '%s' "$cout" | grep -qi 'in progress'; then
+				# Still running: wait for it, never -t over it. A run the
+				# stall rule gave up on (flag O or S) is still ours -- an
+				# abort may stop it; anything else is F.
+				rflag=F
+				case "$(printf '%s' "$p" | cut -d' ' -f3)" in O|S) rflag=O ;; esac
+				retry_pending="$retry_pending
+$dev $presig $rflag"
+				continue
+			fi
+			tout="$($TIMEOUT_BIN 20 "$SMARTCTL" -t "$test_type" "$dev" 2>&1)"
+			trc=$?
+			if [ $((trc & 7)) -ne 0 ]; then
+				journal_log "$test_type retry: smartctl -t $test_type $dev did not issue (status=$trc): $tout"
+				retry_carry="$retry_carry
+$dev $presig O"
+				continue
+			fi
 			retry_pending="$retry_pending
-$dev $presig 0"
+$dev $presig O"
 		done
 		IFS=$OLDIFS
-		# wait for this retry round (bounded, same style as above, short loop)
-		waiting="$retry_pending"
-		rounds=0
-		while [ -n "$(printf '%s' "$waiting" | tr -d '[:space:]')" ] && [ "$rounds" -lt 2000 ]; do
-			notify_watchdog
-			still=""
-			OLDIFS=$IFS; IFS='
-'
-			for p in $waiting; do
-				[ -n "$p" ] || continue
-				dev="$(printf '%s' "$p" | cut -d' ' -f1)"
-				cout="$($TIMEOUT_BIN 20 "$SMARTCTL" -c "$dev" 2>/dev/null)"
-				printf '%s' "$cout" | grep -qi 'in progress' && still="$still
-$p"
-			done
-			IFS=$OLDIFS
-			waiting="$still"
-			# BUG-053: keep the active record's ts fresh through the retry
-			# round -- poll.lua distrusts an active record older than 300s
-			# and drops the timer element to "N/A" for the whole hours-long
-			# retry of a live run otherwise (min_pct deliberately omitted:
-			# a retry round has no meaningful all-drives fraction).
-			publish_maint_active "$test_type" "" "$PHASE_ETA_EPOCH"
-			[ -n "$(printf '%s' "$waiting" | tr -d '[:space:]')" ] && sleep "$POLL_INTERVAL"
-			rounds=$((rounds + 1))
-		done
-		incomplete_list="$retry_carry"
-		OLDIFS=$IFS; IFS='
-'
-		for p in $retry_pending; do
-			[ -n "$p" ] || continue
-			dev="$(printf '%s' "$p" | cut -d' ' -f1)"
-			presig="$(printf '%s' "$p" | cut -d' ' -f2)"
-			postout="$($TIMEOUT_BIN 20 "$SMARTCTL" -l selftest "$dev" 2>/dev/null)"
-			postrow="$(newest_selftest_row "$postout")"
-			cls="$(classify_result "$presig" "$postrow")"
-			[ "$cls" = "INCOMPLETE" ] && incomplete_list="$incomplete_list
-$dev $presig 0"
-		done
-		IFS=$OLDIFS
+		WF_PENDING="$retry_pending"
+		if [ -n "$(printf '%s' "$WF_PENDING" | tr -d '[:space:]')" ]; then
+			if ! wait_for_drives "$test_type"; then
+				rm -f "$CURRENT_PHASE_FILE" 2>/dev/null
+				echo "DEFERRED"
+				return
+			fi
+			retried="$WF_FINISHED"
+		else
+			retried=""
+		fi
+		incomplete_list="$retry_carry
+$(classify_finished "$test_type" "$retried")"
 	done
 
 	# Anything still incomplete after retries: ONE event per drive.
@@ -2087,6 +2267,16 @@ run_maintenance_window() {
 			mark_task_result scrub satisfied
 		elif [ "$rc" -eq 2 ]; then
 			deferred=1
+			# The operator stopped it: drop a pending force, or a forced
+			# scrub (which overrides suspend) restarts every night. A
+			# resilver yield keeps it: the force is still wanted.
+			if [ "${SCRUB_STOP:-}" = operator ]; then
+				state_lock_acquire
+				load_state_fresh
+				set_task_forced scrub 0
+				commit_state "$(build_state_content)" || journal_log "could not persist scrub forced clear"
+				state_lock_release
+			fi
 		else
 			mark_task_result scrub failed
 			deferred=1
@@ -2300,6 +2490,8 @@ cmd_suspend() {
 	late="$(task_late_days "$task")"
 	owed=0
 	if [ "$anchor_ts" -lt "$candidate" ] && [ "$now" -le "$((candidate + late * DAY))" ]; then owed=1; fi
+	# A changed drive count makes long owed on a satisfied anchor (hazard 3).
+	if [ "$task" = long ] && long_drive_count_changed "$now"; then owed=1; fi
 	forced="$(task_forced "$task")"
 	if [ "$owed" -eq 0 ] && [ "$forced" -ne 1 ]; then
 		nd="$(next_due_for "$task" "$now")"
@@ -2348,6 +2540,8 @@ cmd_skip() {
 	late="$(task_late_days "$task")"
 	owed=0
 	if [ "$anchor_ts" -lt "$candidate" ] && [ "$now" -le "$((candidate + late * DAY))" ]; then owed=1; fi
+	# A changed drive count makes long owed on a satisfied anchor (hazard 3).
+	if [ "$task" = long ] && long_drive_count_changed "$now"; then owed=1; fi
 	forced="$(task_forced "$task")"
 	if [ "$owed" -eq 0 ] && [ "$forced" -ne 1 ]; then
 		nd="$(next_due_for "$task" "$now")"
@@ -2475,6 +2669,32 @@ cmd_run() {
 	fi
 }
 
+# First 03:00 local strictly after $1 (nas-maint.timer's OnCalendar;
+# nas-export next_0300 uses the same rule). Built from $1 alone: a
+# relative `date -d "today ..."` would read the wall clock. Offset first:
+# GNU date misreads a trailing "+1 day".
+next_window_epoch() {
+	nwe_day="$(date -d "@$1" +%Y-%m-%d)"
+	nwe_t="$(date -d "$nwe_day 03:00:00" +%s)"
+	if [ "$nwe_t" -le "$1" ]; then
+		nwe_t="$(date -d "1 day $nwe_day 03:00:00" +%s)"
+	fi
+	echo "$nwe_t"
+}
+
+# print_owed <label>: one status line from the last
+# reconcile_and_compute_owed.
+print_owed() {
+	owed_list=""
+	[ "$OWED_SCRUB" -eq 1 ] && owed_list="scrub"
+	[ -n "$TEST" ] && owed_list="${owed_list:+$owed_list, }$TEST"
+	if [ -n "$owed_list" ]; then
+		echo "$1: $owed_list${OWED_REASON:+ ($OWED_REASON)}"
+	else
+		echo "$1: nothing"
+	fi
+}
+
 cmd_status() {
 	now="$(now_epoch)"
 	load_state_fresh
@@ -2516,17 +2736,20 @@ cmd_status() {
 	# landing 1: `status` printed a next-due months away while the owed
 	# computation had already decided a long test for that night, because a
 	# separate window gate had re-opened the anchor.
+	# Two answers: `owed tonight` is what the next 03:00 window will run
+	# (the timer's OnCalendar), `owed now` is what a run started at this
+	# moment would run. They differ before a window that owes new work
+	# (Saturday: Sunday's short). The GUI's queue buttons read the first,
+	# its run-now buttons the second (nas-remote-request guard_owed).
 	RECONCILE_READONLY=1
+	reconcile_and_compute_owed "$(next_window_epoch "$now")"
+	print_owed "owed tonight"
+	# Read-only reconcile still credits anchors in memory: reload, so the
+	# second answer starts from the stored state, not the first's.
+	load_state_fresh
 	reconcile_and_compute_owed "$now"
+	print_owed "owed now"
 	RECONCILE_READONLY=0
-	owed_list=""
-	[ "$OWED_SCRUB" -eq 1 ] && owed_list="scrub"
-	[ -n "$TEST" ] && owed_list="${owed_list:+$owed_list, }$TEST"
-	if [ -n "$owed_list" ]; then
-		echo "owed tonight: $owed_list${OWED_REASON:+ ($OWED_REASON)}"
-	else
-		echo "owed tonight: nothing"
-	fi
 
 	resilver_check
 	case $? in

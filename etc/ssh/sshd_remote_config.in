@@ -1,0 +1,42 @@
+# sshd for the nas-remote gate only (ssh-remote.service). No Include: the
+# main sshd's drop-ins never apply here. Rendered by tools/install from the
+# site values (LAN_NET, WG_NET).
+Port 2223
+# IPv4 any: binds whatever is up, so tunnel timing does not matter; the
+# firewall admits only the LAN and tunnel subnets.
+ListenAddress 0.0.0.0
+HostKey /etc/ssh/remote/ssh_host_ed25519_key
+PidFile /run/sshd-remote.pid
+
+AllowUsers nas-remote@@LAN_NET@ nas-remote@@WG_NET@
+AuthorizedKeysFile /etc/ssh/nas-remote/authorized_keys
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+# No PAM: no PAM session, no logind session for the gate account.
+UsePAM no
+
+ForceCommand /usr/local/sbin/nas-remote-gate
+DisableForwarding yes
+PermitTTY no
+PermitUserRC no
+PermitTunnel no
+PermitUserEnvironment no
+PrintMotd no
+PrintLastLog no
+
+MaxSessions 1
+MaxAuthTries 2
+LoginGraceTime 10
+MaxStartups 4:50:8
+# An authenticated connection with no open channel is closed.
+UnusedConnectionTimeout 15s
+# A session idle 30 s (e.g. a client that stops reading get-all) is closed.
+ChannelTimeout session:command=30s
+# The gate's `watch` stream: a client that goes silent (network cut) is
+# dropped after 3 unanswered probes 10 s apart, so the gate's blocked write
+# ends and its stream slot frees in about 30 s.
+ClientAliveInterval 10
+ClientAliveCountMax 3

@@ -1,0 +1,3 @@
+# Bytecode from running the suites in the checkout; never installed.
+__pycache__/
+*.pyc

@@ -1,0 +1,186 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="790" viewBox="0 0 1100 790" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="13">
+  <title>nas-stack architecture</title>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#444"/>
+    </marker>
+    <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#b5651d"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1100" height="790" fill="#ffffff"/>
+
+  <!-- band labels -->
+  <g font-size="12" fill="#666" font-weight="bold">
+    <text x="20" y="26">HARDWARE</text>
+    <text x="20" y="166">SYSTEMD TIMERS AND SERVICES</text>
+    <text x="20" y="376">SHARED STATE</text>
+    <text x="20" y="486">STATUS DISPLAY</text>
+    <text x="20" y="626">GUI AND REMOTE ACCESS</text>
+  </g>
+
+  <!-- hardware -->
+  <g fill="#eef1f5" stroke="#5a6b80" stroke-width="1.5">
+    <rect x="20" y="40" width="250" height="70" rx="6"/>
+    <rect x="290" y="40" width="200" height="70" rx="6"/>
+    <rect x="510" y="40" width="200" height="70" rx="6"/>
+    <rect x="730" y="40" width="350" height="70" rx="6"/>
+  </g>
+  <g fill="#1d2733">
+    <text x="35" y="66" font-weight="bold">vault pool (ZFS)</text>
+    <text x="35" y="86">8 HDDs, RAIDZ2, zstd</text>
+    <text x="35" y="102" font-size="12" fill="#555">scrubs, SMART self-tests</text>
+    <text x="305" y="66" font-weight="bold">Boot NVMe</text>
+    <text x="305" y="86">Debian 12, root on ext4</text>
+    <text x="305" y="102" font-size="12" fill="#555">/recovery: backup tier 1</text>
+    <text x="525" y="66" font-weight="bold">Drive-bay fans</text>
+    <text x="525" y="86">PWM on the board's</text>
+    <text x="525" y="102">Super I/O chip</text>
+    <text x="745" y="66" font-weight="bold">Backup targets</text>
+    <text x="745" y="86">tier 2: vault/os-backups</text>
+    <text x="745" y="102">tier 3: rescue SSD (tier3-sync)</text>
+  </g>
+
+  <!-- jobs -->
+  <g fill="#f3f8ee" stroke="#5f8a3a" stroke-width="1.5">
+    <rect x="20" y="180" width="200" height="110" rx="6"/>
+    <rect x="240" y="180" width="200" height="110" rx="6"/>
+    <rect x="460" y="180" width="190" height="110" rx="6"/>
+    <rect x="670" y="180" width="200" height="110" rx="6"/>
+    <rect x="890" y="180" width="190" height="110" rx="6"/>
+  </g>
+  <g fill="#1d2733">
+    <text x="35" y="204" font-weight="bold">nas-feed-zpool</text>
+    <text x="35" y="222" font-weight="bold">nas-feed-smart</text>
+    <text x="35" y="244">health feeders</text>
+    <text x="35" y="262" font-size="12" fill="#555">pool and drive state,</text>
+    <text x="35" y="278" font-size="12" fill="#555">health events</text>
+
+    <text x="255" y="204" font-weight="bold">nas-maint</text>
+    <text x="255" y="224">nightly 03:00</text>
+    <text x="255" y="246" font-size="12" fill="#555">monthly scrub, weekly</text>
+    <text x="255" y="262" font-size="12" fill="#555">short and quarterly long</text>
+    <text x="255" y="278" font-size="12" fill="#555">self-tests, retry caps</text>
+
+    <text x="475" y="204" font-weight="bold">nas-backup</text>
+    <text x="475" y="224">nightly 03:30</text>
+    <text x="475" y="246" font-size="12" fill="#555">weekly OS capture as</text>
+    <text x="475" y="262" font-size="12" fill="#555">ZFS snapshots; encrypted</text>
+    <text x="475" y="278" font-size="12" fill="#555">copy to /recovery</text>
+
+    <text x="685" y="204" font-weight="bold">nas-fanctl</text>
+    <text x="685" y="224">always running</text>
+    <text x="685" y="246" font-size="12" fill="#555">fan speed from the</text>
+    <text x="685" y="262" font-size="12" fill="#555">hottest drive; fails</text>
+    <text x="685" y="278" font-size="12" fill="#555">to full speed</text>
+
+    <text x="905" y="204" font-weight="bold">nas-doctor</text>
+    <text x="905" y="224">on demand + GUI</text>
+    <text x="905" y="246" font-size="12" fill="#555">checks every unit,</text>
+    <text x="905" y="262" font-size="12" fill="#555">timer, file and</text>
+    <text x="905" y="278" font-size="12" fill="#555">feeder is live</text>
+  </g>
+
+  <!-- hardware to jobs -->
+  <g stroke="#444" stroke-width="1.4" fill="none" marker-end="url(#a)">
+    <line x1="120" y1="110" x2="120" y2="178"/>
+    <line x1="230" y1="110" x2="320" y2="178"/>
+    <line x1="555" y1="180" x2="840" y2="112"/>
+    <line x1="720" y1="180" x2="640" y2="112"/>
+  </g>
+  <line x1="400" y1="112" x2="520" y2="178" stroke="#444" stroke-width="1.4" marker-start="url(#a)" marker-end="url(#a)"/>
+
+  <!-- state -->
+  <rect x="20" y="390" width="1060" height="60" rx="6" fill="#fff8e8" stroke="#b58a1d" stroke-width="1.5"/>
+  <text x="35" y="415" font-weight="bold" fill="#1d2733">/var/lib/nas-conky</text>
+  <text x="35" y="437" fill="#1d2733">small state files written atomically (temp + rename), the health-events log, heartbeats</text>
+
+  <!-- jobs to state -->
+  <g stroke="#444" stroke-width="1.4" fill="none" marker-end="url(#a)">
+    <line x1="120" y1="290" x2="120" y2="388"/>
+    <line x1="340" y1="290" x2="340" y2="388"/>
+    <line x1="555" y1="290" x2="555" y2="388"/>
+  </g>
+  <line x1="770" y1="290" x2="770" y2="388" stroke="#444" stroke-width="1.4" marker-start="url(#a)"/>
+  <text x="780" y="345" font-size="12" fill="#555">drive temps</text>
+
+  <!-- display chain -->
+  <g fill="#eef4fb" stroke="#3a6ea5" stroke-width="1.5">
+    <rect x="20" y="500" width="190" height="80" rx="6"/>
+    <rect x="245" y="500" width="160" height="80" rx="6"/>
+    <rect x="440" y="500" width="170" height="80" rx="6"/>
+    <rect x="645" y="500" width="190" height="80" rx="6"/>
+    <rect x="870" y="500" width="210" height="80" rx="6"/>
+  </g>
+  <g fill="#1d2733">
+    <text x="35" y="524" font-weight="bold">conky + poll.lua</text>
+    <text x="35" y="544" font-size="12" fill="#555">reads state, /proc,</text>
+    <text x="35" y="560" font-size="12" fill="#555">/sys; color zones,</text>
+    <text x="35" y="576" font-size="12" fill="#555">unknown = grey</text>
+    <text x="260" y="524" font-weight="bold">Xvfb :1</text>
+    <text x="260" y="544" font-size="12" fill="#555">headless X server,</text>
+    <text x="260" y="560" font-size="12" fill="#555">800x480</text>
+    <text x="455" y="524" font-weight="bold">nas-fbcopy</text>
+    <text x="455" y="544" font-size="12" fill="#555">copies each changed</text>
+    <text x="455" y="560" font-size="12" fill="#555">frame</text>
+    <text x="660" y="524" font-weight="bold">beadaDRM</text>
+    <text x="660" y="544" font-size="12" fill="#555">patched DRM driver</text>
+    <text x="660" y="560" font-size="12" fill="#555">(DKMS), framebuffer</text>
+    <text x="885" y="524" font-weight="bold">BeadaPanel 5C</text>
+    <text x="885" y="544" font-size="12" fill="#555">5" USB LCD on the</text>
+    <text x="885" y="560" font-size="12" fill="#555">front of the case</text>
+  </g>
+  <g stroke="#444" stroke-width="1.4" fill="none" marker-end="url(#a)">
+    <line x1="185" y1="450" x2="185" y2="498"/>
+    <line x1="210" y1="540" x2="243" y2="540"/>
+    <line x1="405" y1="540" x2="438" y2="540"/>
+    <line x1="610" y1="540" x2="643" y2="540"/>
+    <line x1="835" y1="540" x2="868" y2="540"/>
+  </g>
+  <text x="845" y="532" font-size="11" fill="#555">USB</text>
+
+  <!-- GUI chain -->
+  <g fill="#f5effa" stroke="#7a4fa0" stroke-width="1.5">
+    <rect x="20" y="640" width="210" height="90" rx="6"/>
+    <rect x="270" y="640" width="190" height="60" rx="6"/>
+    <rect x="500" y="640" width="160" height="60" rx="6"/>
+    <rect x="270" y="715" width="190" height="60" rx="6"/>
+    <rect x="500" y="715" width="160" height="60" rx="6"/>
+    <rect x="740" y="640" width="340" height="135" rx="6"/>
+  </g>
+  <g fill="#1d2733">
+    <text x="35" y="664" font-weight="bold">nas-export</text>
+    <text x="35" y="684" font-size="12" fill="#555">every 60 s / 30 min,</text>
+    <text x="35" y="700" font-size="12" fill="#555">allowlisted snapshot</text>
+    <text x="35" y="716" font-size="12" fill="#555">of status for the GUI</text>
+    <text x="285" y="664" font-weight="bold">nas-web</text>
+    <text x="285" y="684" font-size="12" fill="#555">127.0.0.1, sandboxed</text>
+    <text x="515" y="664" font-weight="bold">nas-gui</text>
+    <text x="515" y="684" font-size="12" fill="#555">desktop window</text>
+    <text x="285" y="739" font-weight="bold">nas-remote-gate</text>
+    <text x="285" y="759" font-size="12" fill="#555">own sshd, port 2223</text>
+    <text x="515" y="739" font-weight="bold">phones, laptops</text>
+    <text x="515" y="759" font-size="12" fill="#555">LAN or WireGuard</text>
+    <text x="755" y="664" font-weight="bold">nas-remote-request</text>
+    <text x="755" y="684" font-size="12" fill="#555">a button press lands in a spool; a .path</text>
+    <text x="755" y="700" font-size="12" fill="#555">unit runs this, which re-checks every guard</text>
+    <text x="755" y="716" font-size="12" fill="#555">(time of day, pool health, work already</text>
+    <text x="755" y="732" font-size="12" fill="#555">owed, recent scrub) before it starts</text>
+    <text x="755" y="748" font-size="12" fill="#555">nas-maint run or nas-backup run.</text>
+    <text x="755" y="766" font-size="12" fill="#555">Refusals are counted and audited.</text>
+  </g>
+  <g stroke="#444" stroke-width="1.4" fill="none" marker-end="url(#a)">
+    <line x1="230" y1="670" x2="268" y2="670"/>
+    <line x1="460" y1="670" x2="498" y2="670"/>
+    <line x1="230" y1="715" x2="268" y2="740"/>
+    <line x1="460" y1="745" x2="498" y2="745" marker-start="url(#a)"/>
+  </g>
+  <path d="M 980 450 L 980 470 L 1090 470 L 1090 600 L 125 600 L 125 638" stroke="#444" stroke-width="1.4" fill="none" marker-end="url(#a)"/>
+  <text x="300" y="594" font-size="11" fill="#555">state, logs, command output</text>
+  <path d="M 420 640 L 420 626 L 790 626 L 790 638" stroke="#b5651d" stroke-width="1.4" stroke-dasharray="5,3" fill="none" marker-end="url(#b)"/>
+  <text x="520" y="620" font-size="11" fill="#b5651d">button presses (spool)</text>
+  <path d="M 460 728 L 700 728 L 700 700 L 738 700" stroke="#b5651d" stroke-width="1.4" stroke-dasharray="5,3" fill="none" marker-end="url(#b)"/>
+  <path d="M 1080 660 L 1094 660 L 1094 170 L 340 170 L 340 178" stroke="#b5651d" stroke-width="1.4" stroke-dasharray="5,3" fill="none" marker-end="url(#b)"/>
+  <path d="M 555 170 L 555 178" stroke="#b5651d" stroke-width="1.4" fill="none" marker-end="url(#b)"/>
+  <text x="868" y="163" font-size="11" fill="#b5651d">nas-maint run / nas-backup run</text>
+</svg>

@@ -1,0 +1,33 @@
+[Unit]
+Description=OpenSSH server for the nas-remote gate only (port 2223)
+# Its own config, host key and PID file; the main sshd (ssh.service), its
+# AllowUsers and its port-22 firewall rules are untouched. No dependency on
+# wg-quick@wg0: LAN viewing never depends on the tunnel, and stopping the
+# tunnel restarts nothing.
+After=ssh.service network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStartPre=/usr/sbin/sshd -t -f /etc/ssh/sshd_remote_config
+ExecStart=/usr/sbin/sshd -D -f /etc/ssh/sshd_remote_config
+ExecReload=/usr/sbin/sshd -t -f /etc/ssh/sshd_remote_config
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=255
+# /run/sshd: one directive set, identical here and in the ssh.service
+# drop-in (ssh.service.d/nas-runtime-dir.conf), so stopping either unit
+# never removes the directory the other needs.
+RuntimeDirectory=sshd
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+# Open connections cannot starve the box, the maintenance window, the
+# backup or the main sshd.
+TasksMax=64
+MemoryMax=256M
+CPUQuota=50%
+
+[Install]
+WantedBy=multi-user.target

@@ -47,6 +47,11 @@ TIER3_SMART_DEVTYPE="${NAS_TIER3_SMART_DEVTYPE:-sntasmedia}"
 SYSTEMCTL="${NAS_SYSTEMCTL:-systemctl}"
 FLOCK="${NAS_FLOCK:-flock}"
 FINDMNT="${NAS_FINDMNT:-findmnt}"
+LSBLK="${NAS_LSBLK:-lsblk}"
+# Where the boot disk's device node and its by-id names live (see
+# boot_disk and boot_disk_lines).
+DEV_DIR="${NAS_DEV_DIR:-/dev}"
+BYID_DIR="${NAS_BYID_DIR:-/dev/disk/by-id}"
 STTY="${NAS_STTY:-stty}"
 SANOID="${NAS_SANOID:-sanoid}"
 # Site directory: values that belong to this box, not to the code (the
@@ -95,17 +100,27 @@ RECOVERY_DIR="${NAS_RECOVERY_DIR:-/recovery}"
 AGE_TIER1_PUB="${NAS_AGE_TIER1_PUB:-/etc/backupservice/age-tier1.pub}"
 AGE_TIER1_KEY="${NAS_AGE_TIER1_KEY:-/etc/backupservice/age-tier1.key}"
 
-# Temp-file cleanup on termination (BUG-061). send_and_encrypt's raw temp
-# is the full UNENCRYPTED zfs send of the OS -- age key included -- sitting
-# beside the final artifact during encryption. Without a trap, a SIGTERM
-# mid-pipeline (TimeoutStartSec overrun is a realistic in-repo killer)
-# orphans a multi-GB plaintext OS image on /recovery that no later run ever
-# matches (PID-embedded names). Callers register their live temps in
-# CLEANUP_TMPS and clear it when done; word-splitting on expansion is
-# deliberate (paths here are all script-generated, no spaces).
+# Temp-file cleanup on termination (BUG-061). The live temps are the
+# encrypted artifact being written and send_and_encrypt's small exit-code
+# file; no plaintext stream is ever written to disk. Without a trap, a
+# signal mid-pipeline (a TimeoutStartSec overrun, or a dropped SSH session
+# during tier3-sync) orphans a multi-GB partial artifact that no later run
+# matches (PID-embedded names). A signal ends the script with the usual
+# 128+N status, and the exit runs the EXIT trap's cleanup; a trap that only
+# removed and returned would let the script carry on after a stop signal
+# (a TERM from systemd would then need SIGKILL). Callers register their
+# live temps in CLEANUP_TMPS and clear it when done; word-splitting on
+# expansion is deliberate (paths here are all script-generated, no spaces).
+# RESTORE_STTY holds a terminal state to put back (tier3-sync turns echo
+# off around age); the EXIT trap restores it, so a Ctrl-C at the
+# passphrase prompt never leaves the operator's terminal without echo.
 CLEANUP_TMPS=""
+RESTORE_STTY=""
 # shellcheck disable=SC2064
-trap 'rm -f $CLEANUP_TMPS' EXIT INT TERM
+trap 'rm -f $CLEANUP_TMPS; [ -n "$RESTORE_STTY" ] && "$STTY" "$RESTORE_STTY" 2>/dev/null' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 TIER3_MOUNT="${NAS_TIER3_MOUNT:-/mnt/tier3}"
 # Pool works by name regardless of which /dev/sdX the drive enumerates as
@@ -735,8 +750,9 @@ do_scheduled_run() {
 	# READ the flag here; CONSUME it only after both locks are held. Deleting
 	# it up front meant a lost lock race silently dropped the operator's
 	# explicit force request with only a generic "already in progress"
-	# message (BUG-025). Left in place on a lock loss, the next invocation
-	# honors it instead.
+	# message (BUG-025). On a lock loss the flag stays and the message says
+	# the request was not run; the expiry below then retires it, so the
+	# operator re-runs `run --force` once the other run is done.
 	#
 	# Expiry (BUG-060): the flag means "run NOW" -- it is written immediately
 	# before a `systemctl start` that consumes it within seconds. If that
@@ -765,7 +781,7 @@ do_scheduled_run() {
 	exec 9>"$RUN_LOCK_FILE"
 	if ! "$FLOCK" -n 9; then
 		if [ "$forced" -eq 1 ]; then
-			echo "nas-backup: another run already in progress; force request kept, next invocation honors it" >&2
+			echo "nas-backup: force request not run: another backup run is in progress; the request expires in 1 h -- run \`nas-backup run --force\` again once that run finishes" >&2
 		else
 			echo "nas-backup: another run already in progress, exiting" >&2
 		fi
@@ -779,7 +795,7 @@ do_scheduled_run() {
 	exec 8>"$MAINT_RUN_LOCK"
 	if ! "$FLOCK" -n 8; then
 		if [ "$forced" -eq 1 ]; then
-			echo "nas-backup: nas-maint run in progress; force request kept, next invocation honors it" >&2
+			echo "nas-backup: force request not run: a nas-maint run is in progress; the request expires in 1 h -- run \`nas-backup run --force\` again once nas-maint finishes" >&2
 		else
 			echo "nas-backup: nas-maint run in progress, deferring to next window" >&2
 		fi
@@ -789,12 +805,15 @@ do_scheduled_run() {
 	# Both locks held -- NOW consume the flag.
 	[ "$forced" -eq 1 ] && rm -f "$FORCE_FLAG_FILE"
 
-	# SIGKILL/OOM orphan sweep (the EXIT/TERM trap can't catch those):
-	# day-old temps from a killed prior run are dead weight -- and the
-	# .raw.tmp ones are plaintext OS images. Locks held, so nothing here
+	# SIGKILL/OOM orphan sweep (the trap can't catch those): temps from a
+	# killed prior run are dead weight. `*.raw.tmp` is the plaintext send
+	# temp older versions of this script wrote; none is written now, but
+	# one left from before must not survive. Locks held, so nothing here
 	# can race a live run's own temps; the -mmin guard is belt-and-braces.
 	find "$RECOVERY_DIR" \( -name '*.raw.tmp' -o -name '*.zfssend.age.*.tmp' \
-		-o -name '.partition-table.sgdisk.*.tmp' \) -mmin +120 -delete 2>/dev/null
+		-o -name '*.send-rc.tmp' -o -name '.partition-table.sgdisk.*.tmp' \
+		-o -name '.boot-disk.txt.*.tmp' \) \
+		-mmin +120 -delete 2>/dev/null
 
 	# No registered feeder, no heartbeat -- deliberate call: a weekly job's
 	# single missed/failed week greying the WHOLE panel (registration's
@@ -833,44 +852,125 @@ do_scheduled_run() {
 	fi
 }
 
+# The boot disk is the disk holding both / and /boot/efi. Its kernel name
+# is not stable: this box has two identical NVMe disks, numbered in probe
+# order, so it is looked up on every run and never written into the code.
+# Prints the device path. Any doubt (a mount not found, / and /boot/efi on
+# different disks, a name that is not a plain disk name, no block device)
+# prints the reason to stderr and fails.
+boot_disk() {
+	bd_root=$("$FINDMNT" -n -o SOURCE --mountpoint / 2>/dev/null) || bd_root=""
+	bd_efi=$("$FINDMNT" -n -o SOURCE --mountpoint /boot/efi 2>/dev/null) || bd_efi=""
+	bd_rp=""
+	bd_ep=""
+	[ -n "$bd_root" ] && bd_rp=$("$LSBLK" -no PKNAME "$bd_root" 2>/dev/null)
+	[ -n "$bd_efi" ] && bd_ep=$("$LSBLK" -no PKNAME "$bd_efi" 2>/dev/null)
+	if [ -z "$bd_rp" ] || [ -z "$bd_ep" ]; then
+		echo "nas-backup: cannot find the boot disk (/ on '$bd_root', /boot/efi on '$bd_efi')" >&2
+		return 1
+	fi
+	if [ "$bd_rp" != "$bd_ep" ]; then
+		echo "nas-backup: / is on $bd_rp but /boot/efi is on $bd_ep -- no single boot disk" >&2
+		return 1
+	fi
+	case $bd_rp in
+	*[!a-z0-9]*)
+		echo "nas-backup: boot disk name '$bd_rp' is not a plain disk name" >&2
+		return 1 ;;
+	esac
+	if [ ! -b "$DEV_DIR/$bd_rp" ]; then
+		echo "nas-backup: boot disk $DEV_DIR/$bd_rp is not a block device" >&2
+		return 1
+	fi
+	echo "$DEV_DIR/$bd_rp"
+}
+
+# Args: boot_disk_path. Prints the boot-disk record: `boot <name>` for the
+# boot disk and `other <name>` for every other NVMe disk, <name> being the
+# disk's by-id name, which carries its serial. The restore reads it to
+# tell two identical disks apart. One name per disk: partitions and the
+# nvme-eui.*, nvme-nvme.* and *_1 aliases are skipped. No boot line fails.
+boot_disk_lines() {
+	bl_want=$(readlink -f "$1") || return 1
+	bl_out=""
+	bl_boot=0
+	for bl_l in "$BYID_DIR"/nvme-*; do
+		[ -L "$bl_l" ] || continue
+		bl_n=${bl_l##*/}
+		case $bl_n in *-part*|nvme-eui.*|nvme-nvme.*|*_1) continue ;; esac
+		bl_t=$(readlink -f "$bl_l") || continue
+		if [ "$bl_t" = "$bl_want" ]; then
+			bl_role=boot
+			bl_boot=1
+		else
+			bl_role=other
+		fi
+		bl_out="$bl_out$bl_role $bl_n
+"
+	done
+	if [ "$bl_boot" -ne 1 ]; then
+		echo "nas-backup: no $BYID_DIR/nvme-* name resolves to the boot disk $1" >&2
+		return 1
+	fi
+	printf '%s' "$bl_out"
+}
+
+# Args: dir disk_path record_lines. Writes dir/partition-table.sgdisk (the
+# disk's GPT) and dir/boot-disk.txt (the record), each through a temp file
+# and a checked mv, so a failure leaves the old files whole.
+write_partition_table() {
+	wp_pt="$1/.partition-table.sgdisk.$$.tmp"
+	wp_bd="$1/.boot-disk.txt.$$.tmp"
+	CLEANUP_TMPS="$wp_pt $wp_bd"
+	if "$SGDISK" --backup="$wp_pt" "$2" >/dev/null \
+		&& mv -f "$wp_pt" "$1/partition-table.sgdisk" \
+		&& printf '%s\n' "$3" > "$wp_bd" \
+		&& mv -f "$wp_bd" "$1/boot-disk.txt"; then
+		CLEANUP_TMPS=""
+		return 0
+	fi
+	rm -f "$wp_pt" "$wp_bd"
+	CLEANUP_TMPS=""
+	return 1
+}
+
 # Args: snapshot final_path age_args...
-# Splits "zfs send | age -o file" into two explicitly-checked steps instead
-# of one pipe -- a real, severe bug caught and fixed during review, present
-# at all three call sites this replaces (do_capture_and_derive's current
-# derive, verify_and_repair_baseline's repair, cmd_tier3_sync). In a pipe,
-# `age -o file` still exits 0 -- encrypting zero bytes is legal input --
-# even when the zfs send upstream of it failed and produced no stdin at
-# all, so `pipe || return 1` (which only sees the pipe's LAST command's
-# exit status) silently missed a real zfs send failure. Concretely: a
-# missing/renamed snapshot, a permissions problem, or a degraded pool would
-# make zfs send fail, age would still happily encrypt zero bytes and exit
-# 0, and the subsequent `mv -f` would overwrite the last-known-good backup
-# file with a worthless empty-plaintext one -- silently, no error anywhere,
-# and (at the do_capture_and_derive call site specifically) the anchor
-# would still be marked "satisfied" for a week that actually produced
-# nothing. Verified directly: a failing zfs send piped through
-# `age -o file` produced exit 0 and clobbered real file content in a
-# throwaway test. Two sequential, individually-checked steps instead --
-# costs one extra temp file's worth of disk headroom at the target
-# location during the operation, a correctness trade worth making.
+# Used by all three derive sites: do_capture_and_derive's current copy,
+# verify_and_repair_baseline's repair and cmd_tier3_sync. The send streams
+# straight into age, so the plaintext OS never touches a disk -- on the
+# tier-3 drive, which leaves the house, that is the whole point.
+#
+# A plain `zfs send | age -o file` would hide a failed send: dash has no
+# pipefail, the pipe's status is age's, and age exits 0 on a short or empty
+# stream, so a broken send would replace the last good artifact with a
+# worthless one. The send's own exit code is therefore written to a small
+# file beside the artifact and required to read exactly 0, alongside age's
+# exit code. A missing file (the group was killed before echo ran), a
+# non-zero code or SIGPIPE (141, age died first) all fail the call; the
+# temp artifact is removed and the final one is never touched.
 send_and_encrypt() {
 	snap="$1"; final="$2"; shift 2
-	raw="$final.$$.raw.tmp"
 	enc="$final.$$.tmp"
-	CLEANUP_TMPS="$raw $enc"
-	"$ZFS" send -c "$snap" > "$raw" || { rm -f "$raw"; CLEANUP_TMPS=""; return 1; }
-	"$AGE" "$@" -o "$enc" < "$raw"
-	status=$?
-	rm -f "$raw"
-	if [ "$status" -ne 0 ]; then
+	st="$final.$$.send-rc.tmp"
+	rm -f "$enc" "$st"
+	CLEANUP_TMPS="$enc $st"
+	{ "$ZFS" send -c "$snap"; echo $? > "$st"; } | "$AGE" "$@" -o "$enc"
+	age_rc=$?
+	send_rc=$(cat "$st" 2>/dev/null)
+	rm -f "$st"
+	if [ "$age_rc" -ne 0 ] || [ "$send_rc" != 0 ]; then
+		echo "nas-backup: encrypted send failed (zfs send rc=${send_rc:-none}, age rc=$age_rc)" >&2
 		rm -f "$enc"
 		CLEANUP_TMPS=""
 		return 1
 	fi
-	mv -f "$enc" "$final"
-	status=$?
+	if ! mv -f "$enc" "$final"; then
+		rm -f "$enc"
+		CLEANUP_TMPS=""
+		return 1
+	fi
 	CLEANUP_TMPS=""
-	return $status
+	return 0
 }
 
 # `Last Bckup` panel counter's writer (BACKUP_PLAN.md item 6, "DELIVERY
@@ -928,8 +1028,9 @@ do_capture_and_derive() {
 
 	# The admin login whose authorized_keys the capture keeps in meta/
 	# (a restore needs it to log in again) comes from the site directory.
-	# Checked before any work, so a missing site file fails the capture
-	# whole instead of leaving a capture without the keys.
+	# A missing or malformed site file fails the capture before any work.
+	# The keys file itself is copied after the rsync (step 1); if that copy
+	# fails, the capture still counts and a severity-1 event says so.
 	admin=""
 	[ -r "$NAS_SITE/admin-user" ] && IFS= read -r admin < "$NAS_SITE/admin-user"
 	case $admin in
@@ -937,6 +1038,12 @@ do_capture_and_derive() {
 		echo "nas-backup: $NAS_SITE/admin-user missing, empty or not a login name" >&2
 		return 1 ;;
 	esac
+
+	# The boot disk and its record are worked out before any work too, so
+	# a box where they cannot be found fails here, not after the rsync,
+	# snapshot and send. Step 4 uses both.
+	pt_disk=$(boot_disk) || return 1
+	pt_lines=$(boot_disk_lines "$pt_disk") || return 1
 
 	# 1. rsync refresh of the bundled layout (root/efi/meta together, so
 	#    one snapshot below freezes all of it atomically).
@@ -957,7 +1064,14 @@ do_capture_and_derive() {
 	#    rc=23 (partial transfer, e.g. one unreadable file) stays a failure:
 	#    unlike a vanished file, a file that EXISTS but didn't copy means the
 	#    capture is genuinely incomplete.
-	"$RSYNC" -a --delete --one-file-system \
+	#
+	#    -H -A -X: hardlinks, POSIX ACLs and xattrs, which -a does not carry.
+	#    Without them a restored system loses file capabilities (ping's
+	#    cap_net_raw lives in security.capability) and the journal's ACLs.
+	#    --numeric-ids keeps owners as numbers, so a restore from a rescue
+	#    system with a different passwd cannot remap them. The EFI leg
+	#    stays plain -a: vfat has no ACLs or xattrs.
+	"$RSYNC" -aHAX --numeric-ids --delete --one-file-system \
 		--exclude=/proc --exclude=/sys --exclude=/dev --exclude=/run \
 		--exclude=/tmp --exclude=/var/tmp --exclude=/mnt --exclude=/media \
 		--exclude=/var/cache/apt/archives \
@@ -967,8 +1081,10 @@ do_capture_and_derive() {
 	[ "$rc" -eq 0 ] || [ "$rc" -eq 24 ] || return 1
 	"$RSYNC" -a --delete /boot/efi/ "/$root_ds/efi/" || return 1
 	mkdir -p "/$root_ds/meta"
-	cp -f "/home/$admin/.ssh/authorized_keys" \
-		"/$root_ds/meta/authorized_keys-$admin" 2>/dev/null
+	if ! cp -f "/home/$admin/.ssh/authorized_keys" \
+		"/$root_ds/meta/authorized_keys-$admin" 2>/dev/null; then
+		emit_health_event backup 1 "weekly capture has no authorized_keys for $admin (/home/$admin/.ssh/authorized_keys missing or unreadable)"
+	fi
 
 	# 2. freeze this generation
 	"$ZFS" snapshot "$root_ds@$gen_tag" || return 1
@@ -990,16 +1106,11 @@ do_capture_and_derive() {
 		-R "$AGE_TIER1_PUB" \
 		|| return 1
 
-	# 4. partition-table dump -- loose, unencrypted, OUTSIDE the captured
-	#    tree (needed before any decrypt/receive step is even possible).
-	tmp_pt="$RECOVERY_DIR/current/.partition-table.sgdisk.$$.tmp"
-	CLEANUP_TMPS="$tmp_pt"
-	"$SGDISK" --backup="$tmp_pt" /dev/nvme0n1 || { rm -f "$tmp_pt"; CLEANUP_TMPS=""; return 1; }
-	# Unchecked mv here used to leave the partition-table artifact silently
-	# stale on failure while still returning success (BUG-064d).
-	mv -f "$tmp_pt" "$RECOVERY_DIR/current/partition-table.sgdisk" \
-		|| { rm -f "$tmp_pt"; CLEANUP_TMPS=""; return 1; }
-	CLEANUP_TMPS=""
+	# 4. partition-table dump of the boot disk, plus the record naming it --
+	#    loose, unencrypted, OUTSIDE the captured tree (needed before any
+	#    decrypt/receive step is even possible). A failed mv fails the
+	#    capture (BUG-064d).
+	write_partition_table "$RECOVERY_DIR/current" "$pt_disk" "$pt_lines" || return 1
 
 	# 5. publish Last Bckup -- after everything above, at the true end of
 	#    core success, per BACKUP_PLAN.md item 6's placement rule.
@@ -1235,36 +1346,45 @@ cmd_tier3_sync() {
 		echo "nas-backup tier3-sync: no os-root snapshot exists yet" >&2
 		exit 1
 	}
+	# Found before the long, passphrase-prompted send, not after it.
+	pt_disk=$(boot_disk) || exit 1
+	pt_lines=$(boot_disk_lines "$pt_disk") || exit 1
 
 	mkdir -p "$TIER3_MOUNT/current"
-	# Terminal echo disabled for the WHOLE window, not just from a
-	# warning message -- BUG found+fixed 2026-09-04, reproduced
-	# byte-for-byte in a real pty before being called fixed.
-	# `send_and_encrypt` runs the entire `zfs send` to a temp file on the
-	# tier-3 drive BEFORE `age` ever starts -- a real, possibly
-	# multi-minute gap for a multi-GB snapshot written over USB. Without
-	# this, a passphrase typed during that gap lands on a normal,
-	# still-echoing terminal (nothing has touched termios yet) and sits
-	# buffered, silently consumed as `age`'s first answer the instant it
-	# starts -- both a plaintext echo AND the operator never realizing
-	# their early input already "answered" the prompt. A warning message
-	# alone doesn't close this: it only helps an operator who reads and
-	# waits, not one who types quickly. Disabling echo for the real
-	# at-risk window closes it regardless of timing. `stty -g` snapshots
-	# the FULL terminal state (not just echo) so restore is exact; failure
-	# to snapshot (no tty) is not fatal -- `stty -echo`/`stty echo` below
-	# then simply no-op harmlessly via the 2>/dev/null.
-	echo "nas-backup tier3-sync: reading vault snapshot (can take a while for a large capture), then age will prompt for a passphrase"
+	# Leftovers from a killed earlier sync. tier3-sync takes no run lock:
+	# one operator, one drive, so no live sync's temps can be here. A
+	# `*.raw.tmp` is a PLAINTEXT OS stream written by an older version of
+	# this script; it is named when removed so the operator knows one was
+	# on the drive.
+	for f in "$TIER3_MOUNT"/current/*.raw.tmp; do
+		[ -e "$f" ] || continue
+		if rm -f "$f"; then
+			echo "nas-backup tier3-sync: removed a plaintext temp left by an older version: $f"
+		else
+			echo "nas-backup tier3-sync: could not remove plaintext temp $f -- remove it by hand" >&2
+		fi
+	done
+	find "$TIER3_MOUNT/current" -maxdepth 1 \( -name '*.zfssend.age.*.tmp' \
+		-o -name '*.send-rc.tmp' -o -name '.partition-table.sgdisk.*.tmp' \
+		-o -name '.boot-disk.txt.*.tmp' \) \
+		-delete 2>/dev/null
+	# Terminal echo is off for the whole sync (BUG found+fixed 2026-09-04,
+	# reproduced in a real pty). age opens the tty and prompts as soon as
+	# the stream starts; the bracket covers anything typed before that
+	# prompt appears, which would otherwise echo in plaintext and be read
+	# as age's first answer. `stty -g` snapshots the FULL terminal state so
+	# the restore is exact; with no tty the stty calls no-op via 2>/dev/null.
+	echo "nas-backup tier3-sync: age will prompt for a passphrase, then encrypt the vault snapshot onto the drive (can take a while for a large capture)"
 	old_stty=$("$STTY" -g 2>/dev/null) || old_stty=""
+	RESTORE_STTY=$old_stty
 	"$STTY" -echo 2>/dev/null
 	send_and_encrypt "$latest" "$TIER3_MOUNT/current/os-current.zfssend.age" -p
 	sync_status=$?
 	[ -n "$old_stty" ] && "$STTY" "$old_stty" 2>/dev/null
+	RESTORE_STTY=""
 	[ "$sync_status" -eq 0 ] || return 1
 
-	tmp_pt="$TIER3_MOUNT/current/.partition-table.sgdisk.$$.tmp"
-	"$SGDISK" --backup="$tmp_pt" /dev/nvme0n1 || return 1
-	mv -f "$tmp_pt" "$TIER3_MOUNT/current/partition-table.sgdisk"
+	write_partition_table "$TIER3_MOUNT/current" "$pt_disk" "$pt_lines" || return 1
 
 	echo "nas-backup tier3-sync: complete"
 }
@@ -1700,14 +1820,39 @@ stale_check_write() {
 	mv -f "$tmp" "$STALE_CHECK_STATE_FILE"
 }
 
-# Cycle-counting, not a day-threshold ladder -- this hook runs right after
-# Friday's own capture, so a totally dead schedule reads as exactly 7d old,
-# same as "just ran fine" under any threshold with the slack a weekly job
-# would normally get. floor() is free from integer division here. ts=0
-# (missing snapshot/artifact) falls out of the same formula with no special
-# case -- it just produces a very large week count, clamped by the caller.
+# Check 2's count: whole weeks since a sanoid snapshot (floored). Its
+# first missed week is caught by sanoid's own weekly_warn through
+# --monitor-snapshots, so the floor costs nothing there. ts=0 (missing
+# snapshot) gives a very large week count, clamped by the caller.
 weeks_missed_since() {
 	echo $(( ($2 - $1) / 604800 ))
+}
+
+# Check 1's count: backup SLOTS missed since a capture at $1, against
+# CUR_ANCHOR_TS (call compute_owed first). Counting seconds would floor:
+# the hook runs minutes after 03:30, so a capture that did not happen this
+# week leaves last week's snapshot a few minutes short of 7 days, which
+# floors to 0 and hides the first missed week. A capture covers its slot,
+# or the next one when it falls inside that slot's early window -- the
+# same rule compute_owed applies to a forced run. Rounded to whole weeks,
+# which absorbs a DST hour. A skip excuses the one slot it closed: when
+# the closed slot is later than the capture's, one week is taken off.
+# ts 0 (never captured) or an unreadable date counts as 99, clamped by
+# the caller.
+missed_slots() {
+	ms_ts="$1"
+	[ "$ms_ts" -gt 0 ] || { echo 99; return 0; }
+	ms_slot=$(anchor_at_or_before "$ms_ts") || { echo 99; return 0; }
+	ms_next=$(add_days_calendar "$ms_slot" "$INTERVAL_DAYS") || { echo 99; return 0; }
+	ms_early=$(add_days_calendar "$ms_next" "-$TOLERANCE_EARLY_DAYS") || { echo 99; return 0; }
+	[ "$ms_ts" -ge "$ms_early" ] && ms_slot=$ms_next
+	ms_n=$(( (CUR_ANCHOR_TS - ms_slot + 302400) / 604800 ))
+	[ "$ms_n" -lt 0 ] && ms_n=0
+	if [ "$ST_DISPOSITION" = "skipped" ] && [ "$ST_ANCHOR_CLOSED_TS" -gt "$ms_slot" ] \
+		&& [ "$ms_n" -gt 0 ]; then
+		ms_n=$((ms_n - 1))
+	fi
+	echo "$ms_n"
 }
 
 # Resolves sanoid.conf's [dataset] -> use_template -> [template_X] ->
@@ -1768,14 +1913,15 @@ weekly_staleness_check() {
 		return 0
 	fi
 
-	# Respect suspend/skip -- a deliberately deferred week must not emit,
-	# otherwise the deferral primitives become unusable and push operators
-	# toward the mask the command surface above already rules out.
-	state_read
-	if [ "$ST_SUSPEND_UNTIL" -gt "$now" ] || [ "$ST_DISPOSITION" = "skipped" ]; then
-		stale_check_write "$now"
-		return 0
-	fi
+	# Deferrals excuse only what they deferred. An active suspend (always
+	# under one interval) silences Check 1; a skip excuses exactly the one
+	# slot it closed, inside missed_slots. Neither touches Check 2: sanoid
+	# runs whether or not the backup is deferred. compute_owed supplies the
+	# state (a corrupt stored anchor already normalised) and CUR_ANCHOR_TS.
+	compute_owed
+	now=$("$DATE_BIN" +%s)
+	suspended=0
+	[ "$ST_SUSPEND_UNTIL" -gt "$now" ] && suspended=1
 
 	# --- Check 1: backupservice's own snapshot + /recovery artifact ---
 	# Two legs, checked independently -- disagreement between them is
@@ -1798,23 +1944,22 @@ weekly_staleness_check() {
 	# before Check 2 ever runs (see cmd_snapshot_hook's own deployment-
 	# order comment) -- Check 1 has no analogous self-heal, since
 	# do_capture_and_derive is Friday-gated, not unconditional.
-	if [ "$ST_DISPOSITION" != "seeded" ]; then
+	if [ "$ST_DISPOSITION" != "seeded" ] && [ "$suspended" -eq 0 ]; then
 		snap_ts=$("$ZFS" list -t snapshot -H -o creation -s creation -p "$BACKUP_DS/os-root" 2>/dev/null | tail -1)
 		case "$snap_ts" in ''|*[!0-9]*) snap_ts=0 ;; esac
 		art_ts=$(stat -c %Y "$RECOVERY_DIR/current/os-current.zfssend.age" 2>/dev/null)
 		case "$art_ts" in ''|*[!0-9]*) art_ts=0 ;; esac
 
-		snap_weeks=$(weeks_missed_since "$snap_ts" "$now")
-		art_weeks=$(weeks_missed_since "$art_ts" "$now")
+		snap_weeks=$(missed_slots "$snap_ts")
+		art_weeks=$(missed_slots "$art_ts")
 		sev1=$snap_weeks
 		[ "$art_weeks" -gt "$sev1" ] && sev1=$art_weeks
 		[ "$sev1" -gt 3 ] && sev1=3
 		if [ "$sev1" -ge 1 ]; then
-			# ts=0 (never existed) still falls through weeks_missed_since's
-			# plain arithmetic fine for severity (a huge number, clamped
-			# above same as any other 3+), but showing that huge number in
-			# the message reads as nonsense -- display "never" instead,
-			# for this text only.
+			# ts=0 (never existed) counts as 99 for severity (clamped
+			# above like any other 3+), but that number in the message
+			# reads as nonsense -- display "never" instead, for this text
+			# only.
 			if [ "$snap_ts" -eq 0 ]; then snap_disp=never; else snap_disp="${snap_weeks}w"; fi
 			if [ "$art_ts" -eq 0 ]; then art_disp=never; else art_disp="${art_weeks}w"; fi
 			emit_health_event backup-stale "$sev1" \
@@ -1887,6 +2032,15 @@ cmd_snapshot_hook() {
 	# service is ever enabled.
 	if ! command -v "$SANOID" >/dev/null 2>&1; then
 		emit_health_event snapshot 1 "sanoid not installed -- vault snapshots are NOT running"
+		exit 0
+	fi
+	# sanoid takes and prunes snapshots by the clock: never run it on one
+	# not asserted synchronized (the rule at clock_synced). This activation
+	# may be the very one whose ExecStart just declined on the clock. The
+	# next nightly activation runs it; a clock that never syncs shows on
+	# nas-doctor's clock row and the greyed feeders.
+	if ! clock_synced; then
+		echo "nas-backup snapshot-hook: skipping sanoid --cron: clock not NTP-synchronized" >&2
 		exit 0
 	fi
 	if ! "$SANOID" --cron >/dev/null 2>&1; then

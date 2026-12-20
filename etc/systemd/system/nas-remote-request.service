@@ -1,0 +1,8 @@
+[Unit]
+Description=GUI button handler: run a press only if every guard passes
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/nas-remote-request
+TimeoutStartSec=120

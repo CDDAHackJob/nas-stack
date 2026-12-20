@@ -3,8 +3,14 @@
 #
 # Drives the REAL script against a throwaway file-backed raidz2 pool, with
 # fake by-path (bay) and by-id links in a scratch dir, a fake bay table, and
-# shims for smartctl and timedatectl. Never touches `vault`, the live bay
-# table, /dev/disk, or /var/lib/nas-*: every state path is redirected.
+# shims for smartctl, timedatectl and logger. Never touches `vault`, the
+# live bay table, /dev/disk, or /var/lib/nas-*: every state path is
+# redirected. The pool is created and re-imported with cachefile=none and
+# no mountpoint, so it never enters /etc/zfs/zpool.cache or the root
+# filesystem; its fixed name means a run killed before its EXIT trap leaves
+# the one pool the next run's fresh_pool destroys first. nas-maint's own
+# journal lines go to the logger shim; zed still logs the test pool's
+# events (a real pool's events reach zed whatever a test does).
 # The pool is destroyed on exit. What this cannot prove: real hot-plug, the
 # HBA bay_identifier cross-check, and the lsblk partition check (files have
 # no partitions) -- those were checked read-only on the real drives.
@@ -14,7 +20,8 @@ set -u
 TOP=$(cd "$(dirname "$0")/../.." && pwd)
 SCRIPT=${SCRIPT:-$TOP/usr/local/bin/nas-maint}
 R=$(mktemp -d)
-POOL=bmrt$$
+POOL=nasreplacetest
+START=$(date '+%Y-%m-%d %H:%M:%S')
 PASS=0; FAIL=0
 cleanup() { zpool destroy -f "$POOL" 2>/dev/null; rm -rf "$R"; }
 trap cleanup EXIT
@@ -32,9 +39,10 @@ case "$*" in
 esac
 EOF
 printf '#!/bin/sh\necho yes\n' > "$R/bin/timedatectl"
-chmod +x "$R/bin/smartctl" "$R/bin/timedatectl"
+printf '#!/bin/sh\necho "$*" >> "%s/journal.log"\n' "$R" > "$R/bin/logger"
+chmod +x "$R/bin/smartctl" "$R/bin/timedatectl" "$R/bin/logger"
 
-export NAS_POOL=$POOL NAS_BYID_DIR=$R/byid NAS_BYPATH_DIR=$R/bypath NAS_BAY_TABLE=$R/bays.lua \
+export PATH="$R/bin:$PATH" NAS_POOL=$POOL NAS_BYID_DIR=$R/byid NAS_BYPATH_DIR=$R/bypath NAS_BAY_TABLE=$R/bays.lua \
   NAS_SMARTCTL=$R/bin/smartctl NAS_TIMEDATECTL=$R/bin/timedatectl \
   NAS_MAINT_STATE_DIR=$R/maint NAS_STATE_DIR=$R/conky NAS_RUN_DIR=$R/run \
   NAS_REPLACE_STDIN_OK=1 NAS_REPLACE_WAIT=20 NAS_REPLACE_POLL=1
@@ -48,7 +56,7 @@ fresh_pool() {
   zpool destroy -f "$POOL" 2>/dev/null
   rm -f "$R/byid/"* "$R/bypath/"* "$R/img/"* "$R/maint/"*; rm -f "$R/conky/health-events.log"
   for i in 1 2 3 4; do disk "SER$i" "$i"; done
-  zpool create -f "$POOL" raidz2 "$R/byid/ata-FAKE_SER1" "$R/byid/ata-FAKE_SER2" \
+  zpool create -f -o cachefile=none -m none "$POOL" raidz2 "$R/byid/ata-FAKE_SER1" "$R/byid/ata-FAKE_SER2" \
     "$R/byid/ata-FAKE_SER3" "$R/byid/ata-FAKE_SER4"
 }
 state_of() { zpool status -P "$POOL" | awk -v id="$1" 'index($1, id) { print $2 }'; }
@@ -90,7 +98,7 @@ grep -q 'not healthy' "$R/out"; check R3c "0" "$?" "names the reason"
 # ---------- R4: missing at import (guid-only member), resumed from an empty bay ----------
 fresh_pool; BAY=2
 zpool export "$POOL"; rm -f "$R/bypath/pci-test-phy2" "$R/byid/ata-FAKE_SER2" "$R/img/SER2"
-zpool import -d "$R/byid" "$POOL" 2>/dev/null
+zpool import -o cachefile=none -d "$R/byid" "$POOL" 2>/dev/null
 check R4 "1" "$(zpool status -P "$POOL" | grep -c 'was ')" "fixture: member shows as guid + was-path"
 ( sleep 2; disk NEW2 2 ) & run yes > "$R/rc"; wait
 check R4b "0" "$(cat "$R/rc")" "empty-bay resume replaces the missing member"
@@ -139,6 +147,12 @@ check R10b "2" "$(NAS_REPLACE_STDIN_OK= sh "$SCRIPT" replace 2 </dev/null >/dev/
 rm -f "$R/maint/"*
 check R11 "long test cleared and queued for tonight 03:00" "$(sh "$SCRIPT" run long 2>&1)" "run long unchanged"
 check R11b "long_forced: 1" "$(grep '^long_forced:' "$R/maint/state")" "run long sets forced"
+
+# ---------- R12: nothing above wrote to the live box's journal or pool cache ----------
+check R12 0 "$(journalctl -q --no-pager SYSLOG_IDENTIFIER=nas-maint --since "$START" 2>/dev/null | grep -c FAKE_)" \
+  "no nas-maint journal line about the fake drives"
+check R12b 1 "$([ -s "$R/journal.log" ] && echo 1 || echo 0)" "they went to the logger shim instead"
+check R12c 0 "$(strings /etc/zfs/zpool.cache 2>/dev/null | grep -c "$POOL")" "test pool not in the live pool cache"
 
 echo
 echo "  passed=$PASS failed=$FAIL"

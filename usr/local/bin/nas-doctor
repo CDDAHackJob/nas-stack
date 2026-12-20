@@ -54,6 +54,7 @@ QUIET=0
 #   file           regular file, NON-EMPTY
 #   exists         present; may legitimately be empty (see health-events.log)
 #   dir:MODE       directory with exactly MODE
+#   listen         (group L) a TCP listener on exactly the target ADDR:PORT
 #   hb:@NAME=UNIT  heartbeat: bare-epoch content, max age from EXPECTED_FEEDERS;
 #                  UNIT is the service that writes it (explains a stale beat)
 #   freshts:N      content "ts=<epoch>" within N seconds
@@ -89,6 +90,8 @@ F dep  conky                          dep
 F dep  Xvfb                           dep
 F dep  luac5.1                        dep
 F dep  sanoid                         dep
+F dep  ss                             dep
+F dep  python3                        dep
 
 # --- A: executables --------------------------------------------------------
 # NAMING TRAP: scripts and units do not share names. nas-feed-zpool is run
@@ -101,6 +104,17 @@ A path /usr/local/bin/nas-fanctl           exec
 A path /usr/local/bin/nas-fbcopy           exec
 A path /usr/local/bin/nas-backup           exec
 A path /usr/local/bin/nas-doctor           exec
+A path /usr/local/bin/nas-export           exec
+A path /usr/local/bin/nas-remote-request   exec
+A path /usr/local/bin/nas-remote-summary   exec
+A path /usr/local/bin/nas-web              exec
+A path /usr/local/bin/nas-gui              exec
+# The gate lives outside /usr/local/bin, so the surprise pass never sees
+# it: this row is its only check.
+A path /usr/local/sbin/nas-remote-gate     exec
+# The allowlist module nas-export, nas-web and the gate all load: without it
+# each fails at start. Not an executable, so the surprise pass never sees it.
+A path /usr/local/lib/nas-stack/allowlist.py file
 
 # --- B: units --------------------------------------------------------------
 # xvfb FIRST: conky and fbcopy carry Requires=nas-xvfb.service, so one dead
@@ -109,16 +123,28 @@ B unit nas-xvfb.service             running
 B unit nas-fbcopy.service           running
 B unit nas-conky.service            running
 B unit nas-fanctl.service           running
+B unit nas-web.service              running
+B unit nas-remote-request.path      running
+B unit ssh-remote.service           running
 # Other always-on services a particular box depends on (its git host, its
 # VPN) are site data: declare them in the site manifest, same row format.
 B unit nas-maint.timer              timer
 B unit nas-events-zpool.timer       timer
 B unit nas-events-smart.timer       timer
 B unit nas-backup.timer             timer
+B unit nas-export-fast.timer        timer
+B unit nas-export-slow.timer        timer
+B unit nas-remote-summary.timer     timer
 B unit nas-events-zpool.service     triggered
 B unit nas-events-smart.service     triggered
 B unit nas-maint.service            triggered
 B unit nas-backup.service           triggered
+# A oneshot mid-run reads activating, which triggered accepts; the slow
+# exporter runs this doctor from inside its own unit.
+B unit nas-export-fast.service      triggered
+B unit nas-export-slow.service      triggered
+B unit nas-remote-request.service   triggered
+B unit nas-remote-summary.service   triggered
 B unit nas-maint.service            execstart:scheduled-run
 B unit nas-backup.service           execstart:scheduled-run
 B unit sanoid.timer                   masked
@@ -130,6 +156,14 @@ C path /opt/nas-conky/nas-panel.conf       file
 C path /opt/nas-conky/poll.lua             luac
 C path /etc/tmpfiles.d/nas-conky.conf      file
 C path /etc/sanoid/sanoid.conf               file
+C path /etc/tmpfiles.d/nas-gui.conf        file
+C path /etc/nas-stack/gui.conf             file
+C path /opt/nas-gui/export-allowlist       file
+C path /etc/nas-web/secret                 file
+C path /etc/ssh/sshd_remote_config         file
+C path /etc/ssh/remote/ssh_host_ed25519_key file
+# Empty until the first device is enrolled.
+C path /etc/ssh/nas-remote/authorized_keys exists
 
 # --- D: state tree ---------------------------------------------------------
 # Directories FIRST: a missing /var/lib/nas-conky fans out to every state
@@ -162,6 +196,17 @@ D path /var/lib/nas-backup                 dir:755
 # Promoted 2026-11-10: nas-backup publishes it (the Last Bckup counter).
 # Caught by the pending control group, as designed.
 D path /var/lib/nas-conky/backup-last      file
+D path /var/lib/nas-conky/export           dir:755
+D path /var/lib/nas-conky/export-cache     dir:700
+D path /run/nas-conky                      dir:700
+D path /run/nas-spool                      dir:755
+D path /run/nas-spool/web                  dir:700
+D path /run/nas-spool/remote               dir:700
+D path /run/nas-remote                     dir:700
+D path /var/lib/nas-remote                 dir:755
+D path /var/lib/nas-remote/last-accepted   file
+D path /var/log/nas-remote                 dir:700
+D path /run/nas-live                       dir:755
 # Pending forever, by design: the control group must never be empty, and
 # this command was DELETED 2026-08-08 when it became nas-maint ack (no
 # alias, no stub). Asserting it absent keeps the self-test running and also
@@ -180,6 +225,14 @@ E path /var/lib/nas-conky/heartbeats/smart hb:@smart=nas-events-smart.service
 E path /var/lib/nas-conky/heartbeats/maint hb:@maint=nas-maint.service
 E path /var/lib/nas-conky/events-status    fresh:120
 E path /var/lib/nas-conky/pool-state       freshts:180
+# GUI export: poll.lua writes poll.json every 60 s, the fast exporter
+# export.json every 60 s, the slow exporter slow.json every 30 min.
+E path /run/nas-conky/poll.json            fresh:180
+E path /var/lib/nas-conky/export/export.json fresh:180
+E path /var/lib/nas-conky/export-cache/slow.json fresh:2400
+# The Live view: poll.lua rewrites live.json every 2 s tick, under a pcall
+# that keeps a failing writer off the panel; a stale file is its only sign.
+E path /run/nas-live/live.json             fresh:30
 '
 
 # Site rows. The site directory (NAS_SITE, untracked; site.example/ in the
@@ -604,6 +657,28 @@ check_dep() {
 	fi
 }
 
+# listen: a TCP listener on exactly ADDR:PORT, read from `ss -ltnH` (kernel
+# socket table only: no connection is made, nothing is written). The local
+# address column must equal the target exactly, so 0.0.0.0:2223 is not
+# satisfied by 192.0.2.1:2223 or [::]:2223.
+SS_LISTEN=""
+SS_OK=0
+load_listen() {
+	SS_LISTEN=$(ss -ltnH 2>/dev/null) && SS_OK=1
+}
+check_listen() {
+	_t=$1; _e=$2
+	if [ "$_e" != listen ]; then
+		emit ERR "$_t" "unknown expect keyword: $_e"
+	elif [ "$SS_OK" -ne 1 ]; then
+		emit ERR "$_t" "ss -ltn unreadable"
+	elif printf '%s\n' "$SS_LISTEN" | awk -v t="$_t" '$4 == t { f = 1 } END { exit !f }'; then
+		emit OK "$_t" "listening"
+	else
+		emit FAIL "$_t" "nothing listening"
+	fi
+}
+
 # zpool/zfs list are metadata reads served from ARC. zdb is banned: it bypasses
 # ARC and wakes the whole array. Spin-down was removed 2026-08-04 and the pool
 # HDDs now spin 24/7, but the rule outlived it -- do not relax on those grounds.
@@ -886,6 +961,14 @@ gend
 gstart "units"
 while read -r k t e; do check_unit "$t" "$e"; done <<EOF
 $(manifest_group B)
+EOF
+gend
+
+gstart "listeners"
+load_listen
+# A box may declare no listener: the empty group yields one blank line.
+while read -r k t e; do [ -n "${t:-}" ] && check_listen "$t" "$e"; done <<EOF
+$(manifest_group L)
 EOF
 gend
 

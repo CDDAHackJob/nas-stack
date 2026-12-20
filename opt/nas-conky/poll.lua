@@ -2063,7 +2063,7 @@ end
 -- malformed file gets, consistent with the doc's own neutral-facts /
 -- safe-default philosophy (never a confident-looking but unverified
 -- countdown). A fresh idle record arrives eventually either way -- the
--- systemd TimeoutStartSec bound will kill a truly hung run, and finalize
+-- systemd RuntimeMaxSec bound will kill a truly hung run, and finalize
 -- (ExecStopPost) always fires on that kill.
 --
 -- Split into a short lead-in (rendered green by the conf, mirroring the
@@ -2220,6 +2220,88 @@ local function sample_drive_health()
 	drv_joined = joined
 end
 
+-- GUI export feed. Every POLL_JSON_EVERY ticks (60 s at update_interval
+-- = 2) one atomic write (temp + rename) of what the exporter (nas-export)
+-- cannot get anywhere else: the render epoch, the full classified
+-- connection lists, the all-time drive highs, the slot map and the
+-- unacked event count. /run/nas-conky is root 0700 (tmpfiles), outside
+-- the exported tree; the exporter decides what leaves the box. Written on
+-- the first tick too, so a restart does not leave the GUI a minute stale.
+-- A run with NAS_STATE_DIR set (the headless suites) writes under it, so
+-- a test never replaces the live file.
+local POLL_JSON_DIR   = os.getenv('NAS_POLL_JSON_DIR')
+	or (os.getenv('NAS_STATE_DIR') and os.getenv('NAS_STATE_DIR') .. '/run')
+	or '/run/nas-conky'
+local POLL_JSON_EVERY = 30
+local POLL_JSON_MAX   = 2000   -- rows per direction, then a "more" count
+local poll_json_tick  = 0
+
+local function json_str(s)
+	s = tostring(s)
+	s = s:gsub('[%c"\\]', function(c)
+		if c == '"' then return '\\"' elseif c == '\\' then return '\\\\' end
+		return string.format('\\u%04x', c:byte())
+	end)
+	return '"' .. s .. '"'
+end
+
+-- Numbers via %.0f / %.17g: Lua 5.4 %d throws on a float, and NaN or inf
+-- is not JSON.
+local function json_num(n)
+	n = tonumber(n)
+	if not n or n ~= n or n == math.huge or n == -math.huge then return 'null' end
+	if n == math.floor(n) then return string.format('%.0f', n) end
+	return string.format('%.17g', n)
+end
+
+local function json_keys(t)
+	local keys = {}
+	for k in pairs(t) do keys[#keys + 1] = k end
+	table.sort(keys)
+	return keys
+end
+
+local function json_conns(list)
+	local parts, n = {}, #list
+	for i = 1, math.min(n, POLL_JSON_MAX) do
+		local e = list[i]
+		parts[i] = '{"proto":' .. json_str(e.proto) .. ',"lport":' .. json_num(e.lport)
+			.. ',"raddr":' .. json_str(e.raddr) .. ',"rport":' .. json_num(e.rport)
+			.. ',"cat":' .. json_num(e.cat) .. '}'
+	end
+	return '{"rows":[' .. table.concat(parts, ',') .. '],"more":'
+		.. json_num(math.max(0, n - POLL_JSON_MAX)) .. '}'
+end
+
+local function write_poll_json(now)
+	local out = {}
+	out[#out + 1] = '{"ts":' .. json_num(now)
+	out[#out + 1] = ',"conn_in":' .. json_conns(conn_in)
+	out[#out + 1] = ',"conn_out":' .. json_conns(conn_out)
+	local a = {}
+	for _, k in ipairs(json_keys(alltime)) do a[#a + 1] = json_str(k) .. ':' .. json_num(alltime[k]) end
+	out[#out + 1] = ',"alltime":{' .. table.concat(a, ',') .. '}'
+	local d = {}
+	for _, k in ipairs(json_keys(DISKS)) do d[#d + 1] = json_str(k) .. ':' .. json_str(DISKS[k]) end
+	out[#out + 1] = ',"disks":{' .. table.concat(d, ',') .. '}'
+	local b = {}
+	for _, k in ipairs(json_keys(BAYS)) do b[#b + 1] = json_str(k) end
+	out[#out + 1] = ',"bays":[' .. table.concat(b, ',') .. ']'
+	out[#out + 1] = ',"events_unacked":' .. json_num(events_unacked) .. '}\n'
+	local path = POLL_JSON_DIR .. '/poll.json'
+	local tmp = path .. '.tmp'
+	local f = io.open(tmp, 'w')
+	if not f then return end   -- dir missing: the exporter reports poll.json unavailable
+	local ok = f:write(table.concat(out))
+	f:close()
+	if ok then os.rename(tmp, path) else os.remove(tmp) end
+end
+
+-- Live record for the GUI's Panel tab, written every tick. Defined near the
+-- end of this file, after the fan and drive-icon state it reads.
+local write_live_json
+local live_last_err
+
 -- Called once per conky tick, from the top of conky.text.
 function conky_poll()
 	if not ready then init() end
@@ -2257,6 +2339,26 @@ function conky_poll()
 	sample_backup_last()
 	sample_maint_next()
 	sample_drive_health()
+
+	poll_json_tick = poll_json_tick - 1
+	if poll_json_tick <= 0 then
+		poll_json_tick = POLL_JSON_EVERY
+		write_poll_json(now)
+	end
+
+	-- Last in the tick and guarded: a fault here must never stop the
+	-- samplers above or the panel. A changed message is printed once, as
+	-- the draw dispatcher does.
+	local ok, err = pcall(write_live_json, now)
+	if ok then
+		live_last_err = nil
+	else
+		err = tostring(err)
+		if live_last_err ~= err then
+			live_last_err = err
+			print('conky poll.lua: live record failed: ' .. err)
+		end
+	end
 	return ''
 end
 
@@ -2695,6 +2797,11 @@ local DRV_FONT            = 'Iosevka Term Slab'
 local DRV_WORDS = { [-1] = 'ERROR', [0] = 'GOOD', [1] = 'WORN',
                     [2] = 'RISK',   [3] = 'FAIL' }
 
+-- The label painted under slot i; the live record carries the same string.
+local function drv_label(i, zone)
+  return i .. ' ' .. (DRV_WORDS[zone] or '?')
+end
+
 -- combo_e, ported from testrender/icons_combo.py: filled platter, one bold
 -- groove, actuator arm. Gaps are painted BLACK rather than cut with
 -- CAIRO_OPERATOR_CLEAR -- on a 24-bit xlib surface CLEAR writes zeros anyway,
@@ -2756,7 +2863,7 @@ local function drives_draw(cr)
     cairo_set_source_rgba(cr, c[1], c[2], c[3], 1)
     drv_icon(cr, cx - DRV_ICON / 2, iy, DRV_ICON)
 
-    local text = i .. ' ' .. (DRV_WORDS[zone] or '?')
+    local text = drv_label(i, zone)
     local w    = #text * DRV_LABEL_ADVANCE
     cairo_set_source_rgba(cr, c[1], c[2], c[3], 1)
     cairo_move_to(cr, cx - w / 2, iy + DRV_ICON + DRV_LABEL_GAP + DRV_LABEL_SIZE)
@@ -2785,6 +2892,164 @@ end
 local function drives_element(cr)
   drives_draw(cr)
 end
+
+-- ===========================================================================
+-- Live record (LIVE_PANEL_PLAN.md): what the panel shows, for the GUI's
+-- Panel tab to draw in the page. Written every tick to /run/nas-live/
+-- live.json (tmpfiles: root 0755; the file lands 0644 under conky's umask).
+-- It holds only what the panel shows, which the exported panel image already
+-- shows. nas-export's allowlist (section `live`) filters it before nas-web
+-- or the nas-remote gate sends any of it.
+--
+-- Every value comes from the panel's own getters, called here exactly as
+-- the conf calls them: lua.<getter> is the value (no arguments), or
+-- lua.<getter>.<arg> (one), or lua.<getter>.<dir>[i] (conn rows). conky
+-- built-ins come through conky_parse, under the names in LIVE_CONKY. The
+-- page maps zone numbers to colours and holds no threshold. LIVE_TESTS.sh
+-- parses nas-panel.conf and fails when a conf call has no field here.
+--
+-- In a test (NAS_STATE_DIR set) the default directory is under that
+-- scratch tree, so a headless suite never writes the live file.
+--
+-- Built inside a factory function: this file's main chunk sits near Lua's
+-- 200-local limit, and the factory's locals live in its own frame.
+-- ===========================================================================
+write_live_json = (function()
+local LIVE_DIR = os.getenv('NAS_LIVE_DIR')
+	or (os.getenv('NAS_STATE_DIR') and os.getenv('NAS_STATE_DIR') .. '/live')
+	or '/run/nas-live'
+
+local function live_seq(prefix, n, out)
+	out = out or {}
+	for i = 1, n do out[#out + 1] = prefix .. i end
+	return out
+end
+local LIVE_CORES = live_seq('', USAGE_CPUS)
+local LIVE_TEMPS = live_seq('nvm', 2, live_seq('hdd', DRV_SLOTS, live_seq('cpu', USAGE_CPUS)))
+local LIVE_FS = json_keys(FS_MOUNTS)
+local LIVE_ZONES = live_seq('usage', USAGE_CPUS, {})
+for _, k in ipairs(LIVE_TEMPS) do LIVE_ZONES[#LIVE_ZONES + 1] = k end
+for _, k in ipairs(LIVE_FS) do LIVE_ZONES[#LIVE_ZONES + 1] = k end
+local LIVE_DS = {}
+for i, d in ipairs(DATASETS) do LIVE_DS[i] = d.key end
+local LIVE_DIRS = { 'in', 'out' }
+
+-- { getter, argument set, rows per argument }
+local LIVE_GETTERS = {
+	{ 'pool_state' }, { 'pool_state_sub' }, { 'pool_state_zone' },
+	{ 'zone', LIVE_ZONES },
+	{ 'usage', LIVE_CORES }, { 'usage_text', LIVE_CORES },
+	{ 'temp', LIVE_TEMPS }, { 'temp_text', LIVE_TEMPS },
+	{ 'fs_pct', LIVE_FS }, { 'fs_pctf', LIVE_FS },
+	{ 'events_zone' }, { 'events_text' },
+	{ 'maint_scrub' }, { 'maint_scrub_zone' },
+	{ 'maint_dskchk' }, { 'maint_dskchk_zone' },
+	{ 'backup_last' }, { 'backup_last_zone' },
+	{ 'zpool_zone' }, { 'zpool_bar' }, { 'zpool', { 'capacity', 'alloc', 'size' } },
+	{ 'ds_zone', LIVE_DS }, { 'ds_pct', LIVE_DS }, { 'ds_alloc', LIVE_DS },
+	{ 'pool_read_bps' }, { 'pool_write_bps' },
+	{ 'pool_read_rate' }, { 'pool_write_rate' },
+	{ 'conn_count', LIVE_DIRS }, { 'conn_more', LIVE_DIRS },
+	{ 'conn_line', LIVE_DIRS, CONN_MAX_ROWS }, { 'conn_cat', LIVE_DIRS, CONN_MAX_ROWS },
+	{ 'maint_next_label' }, { 'maint_next_body' },
+}
+
+-- conky built-ins the conf shows: { record key, the conf's own text }.
+-- Each key is named in the allowlist's live section.
+local LIVE_CONKY = {
+	{ 'cpu', '${cpu}' }, { 'mem', '${mem}' }, { 'memmax', '${memmax}' },
+	{ 'memperc', '${memperc}' }, { 'swap', '${swap}' }, { 'swapmax', '${swapmax}' },
+	{ 'swapperc', '${swapperc}' },
+	{ 'downspeed', '${downspeed enp3s0}' }, { 'upspeed', '${upspeed enp3s0}' },
+	{ 'downspeedf', '${downspeedf enp3s0}' }, { 'upspeedf', '${upspeedf enp3s0}' },
+	{ 'time_hm', '${time %H:%M}' }, { 'time_month', '${time %B}' },
+	{ 'time_day', '${time %d}' }, { 'time_year', '${time %Y}' },
+}
+
+-- Graph history, one column per tick: the ring length is the graph's width
+-- in the conf (memgraph/cpugraph/down/upspeedgraph 50,150; lua_graph 40,195).
+-- Every record carries the rings, so a page opened mid-session draws full
+-- graphs at once.
+local LIVE_RING = { cpu = 150, mem = 150, down = 150, up = 150,
+                    pool_read = 195, pool_write = 195 }
+local live_rings = {}
+for k in pairs(LIVE_RING) do live_rings[k] = {} end
+local live_seq_no = 0
+
+local function live_push(name, v)
+	local r = live_rings[name]
+	r[#r + 1] = math.floor((tonumber(v) or 0) + 0.5)
+	while #r > LIVE_RING[name] do table.remove(r, 1) end
+end
+
+local function live_json(v)
+	local t = type(v)
+	if t == 'number' then return json_num(v) end
+	if t == 'string' then return json_str(v) end
+	if t == 'boolean' then return tostring(v) end
+	if t ~= 'table' then return 'null' end
+	local parts = {}
+	if v[1] ~= nil or next(v) == nil then
+		for i = 1, #v do parts[i] = live_json(v[i]) end
+		return '[' .. table.concat(parts, ',') .. ']'
+	end
+	for _, k in ipairs(json_keys(v)) do
+		parts[#parts + 1] = json_str(k) .. ':' .. live_json(v[k])
+	end
+	return '{' .. table.concat(parts, ',') .. '}'
+end
+
+return function(now)
+	live_seq_no = live_seq_no + 1
+	local lua = {}
+	for _, g in ipairs(LIVE_GETTERS) do
+		local fn = _G['conky_' .. g[1]]
+		if not g[2] then
+			lua[g[1]] = fn()
+		else
+			local m = {}
+			for _, a in ipairs(g[2]) do
+				if g[3] then
+					local rows = {}
+					for i = 1, g[3] do rows[i] = fn(a, tostring(i)) end
+					m[a] = rows
+				else
+					m[a] = fn(a)
+				end
+			end
+			lua[g[1]] = m
+		end
+	end
+
+	-- conky_parse exists only inside conky; a headless load has none.
+	local conky = {}
+	if type(conky_parse) == 'function' then
+		for _, s in ipairs(LIVE_CONKY) do conky[s[1]] = conky_parse(s[2]) end
+	end
+	live_push('cpu', conky.cpu)
+	live_push('mem', conky.memperc)
+	live_push('down', (tonumber(conky.downspeedf) or 0) * 1024)
+	live_push('up', (tonumber(conky.upspeedf) or 0) * 1024)
+	live_push('pool_read', pool_read_bps)
+	live_push('pool_write', pool_write_bps)
+
+	local drives = {}
+	for i = 1, DRV_SLOTS do
+		local z = drv_zones[i] or -1
+		drives[i] = { zone = z, label = drv_label(i, z) }
+	end
+
+	local data = live_json({ ts = now, seq = live_seq_no, lua = lua, conky = conky,
+	                         rings = live_rings, fan = fan_zone(), drives = drives }) .. '\n'
+	local path = LIVE_DIR .. '/live.json'
+	local tmp = path .. '.tmp'
+	local f = io.open(tmp, 'w')
+	if not f then return end   -- dir missing: no live view, nothing to report
+	local ok = f:write(data)
+	f:close()
+	if ok then os.rename(tmp, path) else os.remove(tmp) end
+end
+end)()
 
 -- ===========================================================================
 -- Draw dispatcher -- the single registered lua_draw_hook_post.

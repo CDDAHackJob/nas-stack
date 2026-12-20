@@ -1,0 +1,5 @@
+next-due            : 2026-12-25 03:00
+last-closed anchor  : 2026-12-18 (satisfied)
+status              : not suspended
+owed                : no
+run --force now     : extra backup; the Fri 2026-12-25 run still happens

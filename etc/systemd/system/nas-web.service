@@ -1,0 +1,20 @@
+[Unit]
+Description=NAS status GUI web server (127.0.0.1 only)
+After=network.target systemd-tmpfiles-setup.service
+
+[Service]
+Type=simple
+User=nas-web
+Group=nas-web
+ExecStart=/usr/local/bin/nas-web
+# The client secret: root 0600 on disk, readable here only through the
+# credential directory. Never in a served page.
+LoadCredential=secret:/etc/nas-web/secret
+Restart=on-failure
+RestartSec=10
+# The sandbox lines live in nas-web.service.d/sandbox.conf, so
+# opt/nas-gui/SANDBOX_PROBE.sh can apply exactly the same set to a
+# transient unit.
+
+[Install]
+WantedBy=multi-user.target

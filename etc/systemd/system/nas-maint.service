@@ -28,12 +28,18 @@ NotifyAccess=all
 # The script's own `[ -d ] || mkdir -p` is authoritative, because
 # NAS_MAINT_STATE_DIR is overridable and hand/harness runs get no unit.
 StateDirectory=nas-maint
+# TimeoutStartSec bounds only the wait for READY=1, which the script sends as
+# its first action, so it never ends a run. RuntimeMaxSec is the run cap: past
+# it systemd sends SIGTERM (SIGKILL after TimeoutStopSec), the result is
+# `timeout`, and ExecStopPost (finalize) still runs and records it.
 # 47h is PROVISIONAL - must exceed a measured full-pool scrub (runs to completion,
 # no pause/budget). Too small = the monthly scrub is killed every month. See Wrinkle #2.
+# nas-maint's RUN_MAX_SEC must match it (the long-retry fit check).
 TimeoutStartSec=47h
+RuntimeMaxSec=47h
 TimeoutStopSec=120
-# WatchdogSec catches a WEDGED orchestrator in minutes (the 47h cap is only the
-# absolute backstop). A few multiples of the poll interval; loop pings keep it fed.
+# WatchdogSec catches a WEDGED orchestrator in minutes (the 47h RuntimeMaxSec is
+# only the absolute backstop). A few multiples of the poll interval; loop pings keep it fed.
 WatchdogSec=300
 # The verb is REQUIRED (2026-08-08). A bare `nas-maint` no longer runs the
 # nightly window -- it prints usage and exits 2 -- so this line and the

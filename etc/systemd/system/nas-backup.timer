@@ -14,10 +14,11 @@ Description=Nightly candidate window for the weekly NAS OS backup (script decide
 #
 # Fires NIGHTLY, not just Friday -- the same nightly-window pattern as
 # nas-maint.timer, and for the same reason: the script's compute_owed
-# logic has a 1-day-early/3-day-late tolerance window around the
-# Friday anchor specifically so a missed or failed attempt gets a real
-# retry chance. A Friday-only timer would defeat that entirely -- if
-# Friday's run failed, there'd be no next opportunity until literally
+# logic keeps an unmet Friday anchor owed for 3 days after it (the
+# 3-day early window applies only to forced runs), so a missed or
+# failed attempt gets a real retry chance. A Friday-only timer would
+# defeat that entirely -- if Friday's run failed, there'd be no next
+# opportunity until literally
 # next Friday, well past the 3-day late-tolerance. Firing nightly costs
 # nothing on the common no-op night (compute_owed is cheap date
 # arithmetic, no real I/O) -- the expensive work still only runs within

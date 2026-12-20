@@ -2,6 +2,11 @@
 # install -- copy the nas-stack tree's files to their install paths.
 #
 #   tools/install [--dry-run]
+#   tools/install --device DIR
+#
+# --device DIR writes the device-side files (device/, templates rendered)
+# into DIR, for copying to a laptop or phone at enrolment. It installs
+# nothing on this box.
 #
 # The repo's usr/, etc/ and opt/ mirror the install paths. Each file whose
 # installed copy differs is installed (mode 0755 if it starts with #!,
@@ -24,10 +29,19 @@
 set -eu
 me=install
 dry=0
+device=
 case ${1:-} in
 --dry-run) dry=1 ;;
+--device)
+	device=${2:-}
+	[ -n "$device" ] || { echo "usage: tools/install --device DIR" >&2; exit 2; }
+	;;
 '') ;;
-*) echo "usage: tools/install [--dry-run]" >&2; exit 2 ;;
+*) echo "usage: tools/install [--dry-run | --device DIR]" >&2; exit 2 ;;
+esac
+case $device in
+''|/*) ;;
+*) device=$(pwd)/$device ;;
 esac
 
 top=$(cd "$(dirname "$0")/.." && pwd)
@@ -73,15 +87,41 @@ trap 'rm -rf "$tmp"' EXIT
 
 cd "$top"
 
+trees="usr etc opt"
+[ -n "$device" ] && trees=device
+
 # Every template's values are checked before anything is copied, so a
 # missing value refuses the whole install instead of half of it.
-for t in $(find usr etc opt -type f -name '*.in'); do
+for t in $(find $trees -type f -name '*.in'); do
 	for n in $(grep -o '@[A-Z][A-Z0-9_]*@' "$t" | sort -u | tr -d @); do
 		value "$n" >/dev/null
 	done
 done
 
-find usr etc opt -type f | sort | while IFS= read -r rel; do
+if [ -n "$device" ]; then
+	mkdir -p "$device"
+	find device -type f | sort | while IFS= read -r rel; do
+		out=$device/${rel#device/}
+		mkdir -p "$(dirname "$out")"
+		case $rel in
+		*.in) render "$rel" "${out%.in}"; out=${out%.in} ;;
+		*) cp "$rel" "$out" ;;
+		esac
+		if [ "$(head -c 2 "$out")" = '#!' ]; then chmod 0755 "$out"; else chmod 0644 "$out"; fi
+		echo "$out"
+	done
+	# The helper serves the same GUI bundle as nas-web.
+	mkdir -p "$device/www"
+	for f in opt/nas-gui/www/*; do
+		install -m 0644 "$f" "$device/www/"
+		echo "$device/www/$(basename "$f")"
+	done
+	echo "$me: device files written to $device; nothing installed on this box." >&2
+	exit 0
+fi
+
+# Bytecode a test run left in the checkout is never installed.
+find usr etc opt -type f ! -path '*/__pycache__/*' ! -name '*.pyc' | sort | while IFS= read -r rel; do
 	src=$rel
 	dest=$root/$rel
 	case $rel in

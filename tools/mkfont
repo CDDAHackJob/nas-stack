@@ -1,0 +1,52 @@
+#!/usr/bin/python3 -I
+"""mkfont -- make the GUI bundle's two web fonts from the panel's font.
+
+    tools/mkfont [FONT_DIR]       (default /usr/share/fonts/iosevka)
+
+Run by hand when the panel font changes; the output is committed. Takes
+face 0 ("Iosevka Term Slab", normal width) of SGr-IosevkaTermSlab-Regular.ttc
+and of -Bold.ttc, subsets each to U+0020-007E (the panel conf and poll.lua
+hold no other character), and writes opt/nas-gui/www/iosevka-nas-regular.woff2
+and iosevka-nas-bold.woff2. The font is under the SIL Open Font License 1.1
+with no Reserved Font Name: each copy ships with its copyright notice and the
+licence, opt/nas-gui/www/OFL.txt (upstream LICENSE.md, whole), which
+nas-web and the device helper serve beside the fonts.
+
+Needs python3-fonttools and python3-brotli.
+"""
+
+import os
+import sys
+
+from fontTools import subset
+from fontTools.ttLib import TTFont
+
+FACES = (("SGr-IosevkaTermSlab-Regular.ttc", "iosevka-nas-regular.woff2"),
+         ("SGr-IosevkaTermSlab-Bold.ttc", "iosevka-nas-bold.woff2"))
+
+
+def main():
+    src = sys.argv[1] if len(sys.argv) > 1 else "/usr/share/fonts/iosevka"
+    www = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "opt", "nas-gui", "www")
+    for ttc, out in FACES:
+        font = TTFont(os.path.join(src, ttc), fontNumber=0)
+        family = font["name"].getDebugName(1)
+        if family != "Iosevka Term Slab":
+            sys.exit("mkfont: face 0 of %s is %r, not Iosevka Term Slab" % (ttc, family))
+        opts = subset.Options()
+        opts.flavor = "woff2"
+        opts.name_IDs = ["*"]           # keep the copyright and licence records
+        opts.name_languages = ["*"]
+        opts.notdef_outline = True
+        sub = subset.Subsetter(opts)
+        sub.populate(unicodes=range(0x20, 0x7F))
+        sub.subset(font)
+        path = os.path.join(www, out)
+        font.flavor = "woff2"
+        font.save(path)
+        print("%s %d bytes" % (os.path.normpath(path), os.path.getsize(path)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,814 @@
+#!/usr/bin/python3 -I
+"""nas-export -- build the GUI's export tree from an allowlist.
+
+    nas-export fast    every 60 s (nas-export-fast.timer)
+    nas-export slow    every 30 min (nas-export-slow.timer)
+
+The slow job writes its sections to EXPORT_CACHE/slow.json (root 0700, never
+served). The fast job builds its own sections, merges the last slow.json,
+and passes everything through the ALLOWLIST (field, source, type, bounds)
+before writing EXPORT_DIR/export.json and panel.png (temp + rename, 0644).
+Not on the allowlist = never exported; a value outside its bounds is
+dropped; text is stripped of control characters and cut to its length.
+
+Failure is per source, and per row where a source is per item: a source
+that times out or whose output does not parse is reported as unavailable
+with the time of its last good value, and only the fields it feeds are
+missing. A source is judged by its output text, never its exit status
+(nas-doctor exits 1 on any FAIL, smartctl's status is a bitmask).
+
+Every source command and path comes from SOURCES below. With
+NAS_EXPORT_TEST_ROOT set, paths are read under that root, commands are not
+run: their output is read from ROOT/cmd/<name> (ROOT/cmd/<name>.timeout
+simulates a timeout), and each argv is appended to ROOT/argv.log.
+
+Each job takes its own flock (-n: a run that finds it held exits) and never
+the maintenance run lock. Read-only towards everything else: smartctl runs
+with -n standby, nas-doctor is inert by contract.
+"""
+
+import fcntl
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+TEST_ROOT = os.environ.get("NAS_EXPORT_TEST_ROOT", "")
+SITE_CONF = "/etc/nas-stack/gui.conf"
+
+EXPORT_DIR = "/var/lib/nas-conky/export"
+EXPORT_CACHE = "/var/lib/nas-conky/export-cache"
+ALLOWLIST = "/opt/nas-gui/export-allowlist"
+POLL_JSON = "/run/nas-conky/poll.json"
+STATE_DIR = "/var/lib/nas-conky"
+SMART_STATE = STATE_DIR + "/feed-smart.state"
+EVENTS_ACK = STATE_DIR + "/events-ack"
+HEALTH_LOG = STATE_DIR + "/health-events.log"
+HEALTH_ARCHIVE = STATE_DIR + "/health-events.archive"
+MAINT_RUNNING = "/run/nas-maint.running"
+LAST_ACCEPTED = "/var/lib/nas-remote/last-accepted"
+
+FAST_TIMEOUT = 10
+SLOW_TIMEOUT = 60
+POLL_MAX_AGE = 180          # poll.json older than this is unavailable
+EXPORT_MAX = 512 * 1024     # export.json size bound
+if TEST_ROOT and os.environ.get("NAS_EXPORT_TEST_MAX"):
+    # The caps below keep real output far under the bound, so the
+    # suite exercises fit() with a smaller one.
+    EXPORT_MAX = int(os.environ["NAS_EXPORT_TEST_MAX"])
+CAP_CONN = 500              # connection rows per direction
+CAP_SNAPS = 300             # snapshot rows in all
+CAP_EVENTS = 500            # newest health-log lines
+CAP_STATUS_LINES = 40       # status-command lines per command
+
+CONN_CATS = {0: "unknown", 1: "trusted", 2: "mine", 3: "internet",
+             4: "ups", 5: "zpool", 6: "git"}
+
+
+def p(path):
+    """A source path, under the test root when one is set."""
+    return TEST_ROOT + path if TEST_ROOT else path
+
+
+def log(msg):
+    print("nas-export: " + msg, file=sys.stderr, flush=True)
+
+
+def site_conf():
+    """NAME=value lines rendered at install from the site values."""
+    conf = {}
+    try:
+        with open(p(SITE_CONF), encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    conf[k.strip()] = v.strip()
+    except OSError as e:
+        log("cannot read %s: %s" % (SITE_CONF, e))
+    return conf
+
+
+CONF = site_conf()
+
+
+def sources():
+    """The one table of source commands (argv) by name."""
+    ups = CONF.get("UPS_NAME", "")
+    jails = CONF.get("F2B_JAILS", "").split()
+    t = {
+        "maint": ["nas-maint", "status"],
+        "backup": ["nas-backup", "status"],
+        "scan": ["zpool", "status", "vault"],
+        "wg": ["wg", "show", CONF.get("WG_IF", "wg0"), "latest-handshakes"],
+        "ups": ["upsc", ups] if ups else None,
+        "preview": ["nas-remote-request", "--preview"],
+        "panel": None,  # special: xwd | ffmpeg, see panel_png()
+        "zpool_list": ["zpool", "list", "-H", "-p", "-o",
+                       "size,alloc,free,frag,cap,health", "vault"],
+        "zpool_status": ["zpool", "status", "-p", "vault"],
+        "zfs_list": ["zfs", "list", "-H", "-p", "-o",
+                     "name,used,avail,compressratio", "-r", "vault"],
+        "snapshots": ["zfs", "list", "-H", "-p", "-t", "snapshot", "-o",
+                      "name,creation,used,referenced", "-r", "vault"],
+        "doctor": ["nas-doctor"],
+    }
+    for j in jails:
+        t["f2b_" + j] = ["fail2ban-client", "status", j]
+    return t
+
+
+class Unavailable(Exception):
+    pass
+
+
+def run(name, argv, timeout, binary=False):
+    """Output of one source command, or Unavailable. Exit status ignored."""
+    if argv is None:
+        raise Unavailable("not configured")
+    if TEST_ROOT:
+        with open(TEST_ROOT + "/argv.log", "a", encoding="utf-8") as f:
+            f.write(json.dumps(argv) + "\n")
+        base = TEST_ROOT + "/cmd/" + name.replace("/", "_")
+        if os.path.exists(base + ".timeout"):
+            raise Unavailable("timeout")
+        try:
+            with open(base, "rb") as f:
+                data = f.read()
+        except OSError:
+            raise Unavailable("missing")
+        return data if binary else data.decode("utf-8", "replace")
+    try:
+        r = subprocess.run(argv, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=timeout,
+                           stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise Unavailable("timeout")
+    except OSError as e:
+        raise Unavailable(str(e))
+    return r.stdout if binary else r.stdout.decode("utf-8", "replace")
+
+
+def read_text(path):
+    try:
+        with open(p(path), encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        raise Unavailable("missing")
+
+
+# ---------------------------------------------------------------- sources
+
+class Status:
+    """Per-source ok / unavailable, with the last good time persisted."""
+
+    def __init__(self, path, now):
+        self.path, self.now = path, now
+        try:
+            with open(path, encoding="utf-8") as f:
+                self.last_good = json.load(f)
+        except (OSError, ValueError):
+            self.last_good = {}
+        self.state = {}
+
+    def ok(self, name):
+        self.last_good[name] = self.now
+        self.state[name] = {"ok": True, "since": None}
+
+    def bad(self, name, why):
+        log("source %s unavailable: %s" % (name, why))
+        self.state[name] = {"ok": False, "since": self.last_good.get(name)}
+
+    def save(self):
+        write_atomic(self.path, json.dumps(self.last_good), 0o600)
+
+
+def guarded(st, name, fn):
+    """fn() under one source's failure rule: Unavailable or a parse error
+    marks only this source, and returns None."""
+    try:
+        v = fn()
+    except Unavailable as e:
+        st.bad(name, str(e))
+        return None
+    except (ValueError, IndexError, KeyError, TypeError) as e:
+        st.bad(name, "unparseable: %s" % e)
+        return None
+    st.ok(name)
+    return v
+
+
+def lines_of(text):
+    out = [l for l in text.splitlines() if l.strip()]
+    if not out:
+        raise ValueError("empty output")
+    return out
+
+
+def load_poll(now):
+    d = json.loads(read_text(POLL_JSON))
+    if not isinstance(d, dict) or not isinstance(d.get("ts"), (int, float)):
+        raise ValueError("no ts")
+    if now - d["ts"] > POLL_MAX_AGE:
+        raise Unavailable("stale: %ds old" % (now - d["ts"]))
+    return d
+
+
+def conn_rows(block):
+    rows = []
+    for e in block["rows"]:
+        rows.append({"proto": e["proto"], "lport": e["lport"],
+                     "raddr": e["raddr"], "rport": e["rport"],
+                     "cat": CONN_CATS.get(e["cat"], "unknown")})
+    more = int(block.get("more", 0))
+    if len(rows) > CAP_CONN:
+        more += len(rows) - CAP_CONN
+        rows = rows[:CAP_CONN]
+    return {"rows": rows, "more": more}
+
+
+def wg_handshake(text):
+    # "<public key>\t<epoch>" per peer; keys are never kept.
+    epochs = []
+    for line in lines_of(text):
+        f = line.split("\t")
+        if len(f) != 2 or not f[1].isdigit():
+            raise ValueError("bad handshake line")
+        epochs.append(int(f[1]))
+    return max(epochs)
+
+
+def f2b_banned(text):
+    m = re.search(r"Currently banned:\s*(\d+)", text)
+    if not m:
+        raise ValueError("no banned count")
+    return int(m.group(1))
+
+
+def maint_section(text, now):
+    lines = lines_of(text)
+    owed = None
+    forced = []
+    for l in lines:
+        if l.startswith("owed tonight: "):
+            owed = l[len("owed tonight: "):]
+            forced = re.findall(r"\b(short|scrub|long) forced by operator", l)
+    if owed is None:
+        raise ValueError("no owed line")
+    return {"status": lines[:CAP_STATUS_LINES], "owed": owed,
+            "forced": sorted(set(forced)), "next_window": next_0300(now)}
+
+
+def scan_line(text):
+    for l in text.splitlines():
+        s = l.strip()
+        if s.startswith("scan: "):
+            return s
+    raise ValueError("no scan line")
+
+
+def next_0300(now):
+    lt = time.localtime(now)
+    for add in (0, 1, 2):
+        t = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday + add,
+                         3, 0, 0, 0, 0, -1))
+        if t > now:
+            return int(t)
+    raise ValueError("no next 03:00")
+
+
+def ups_section(text):
+    v = {}
+    for l in text.splitlines():
+        if ": " in l:
+            k, val = l.split(": ", 1)
+            v[k] = val
+    if "ups.status" not in v:
+        raise ValueError("no ups.status")
+
+    def num(k):
+        try:
+            return float(v[k])
+        except (KeyError, ValueError):
+            return None
+    return {"status": v["ups.status"], "charge": num("battery.charge"),
+            "runtime": num("battery.runtime"), "load": num("ups.load"),
+            "voltage": num("input.voltage")}
+
+
+def ups_gate():
+    mode = read_text(CONF["UPS_MODE_FILE"]).strip()
+    cap = read_text(CONF["UPS_CAP_FILE"]).strip()
+    if not cap.isdigit():
+        raise ValueError("cap not a number")
+    return {"armed": mode == "live", "cap": int(cap)}
+
+
+def events_section():
+    """The file set `nas-maint log` reads: archive and live log, each with
+    its rotated generations (gzip past .1), duplicates dropped."""
+    import gzip
+    d = os.path.dirname(p(HEALTH_LOG))
+    texts = []
+    try:
+        names = os.listdir(d)
+    except OSError:
+        raise Unavailable("state dir unreadable")
+    for base in (os.path.basename(HEALTH_ARCHIVE), os.path.basename(HEALTH_LOG)):
+        gens = []
+        for n in names:
+            m = re.fullmatch(re.escape(base) + r"\.([0-9]+)(\.gz)?", n)
+            if m:
+                gens.append((int(m.group(1)), n))
+        for _, n in sorted(gens, reverse=True):
+            full = os.path.join(d, n)
+            try:
+                if n.endswith(".gz"):
+                    with gzip.open(full, "rt", encoding="utf-8", errors="replace") as f:
+                        texts.append(f.read())
+                else:
+                    with open(full, encoding="utf-8", errors="replace") as f:
+                        texts.append(f.read())
+            except (OSError, EOFError):
+                log("unreadable generation %s" % n)
+    found = False
+    for path in (HEALTH_ARCHIVE, HEALTH_LOG):
+        try:
+            texts.append(read_text(path))
+            found = True
+        except Unavailable:
+            pass
+    if not found:
+        raise Unavailable("no live log or archive")
+    try:
+        ack = float(read_text(EVENTS_ACK).strip() or 0)
+    except (Unavailable, ValueError):
+        ack = 0.0
+    seen = set()
+    rows = []
+    for t in texts:
+        for line in t.splitlines():
+            if line in seen:
+                continue
+            seen.add(line)
+            f = line.split("\t", 3)
+            if len(f) < 4:
+                continue
+            try:
+                ts = float(f[0])
+            except ValueError:
+                continue
+            rows.append((ts, line, {"ts": int(ts), "sev": f[1], "src": f[2],
+                                    "msg": f[3], "unacked": ts > ack}))
+    rows.sort(key=lambda r: (r[0], r[1]))
+    more = max(0, len(rows) - CAP_EVENTS)
+    keep = [r[2] for r in rows[-CAP_EVENTS:]]
+    keep.reverse()          # newest first
+    return {"lines": keep, "more": more}
+
+
+def panel_png():
+    """xwd of display :1 piped through ffmpeg into PNG bytes."""
+    if TEST_ROOT:
+        return run("panel", ["xwd", "|", "ffmpeg"], FAST_TIMEOUT, binary=True)
+    env = dict(os.environ, XAUTHORITY="/run/nas-xvfb/auth")
+    # ffmpeg's xwd reader fails on a pipe ("does not contain any stream")
+    # but reads the same dump from a file, so the dump goes through one.
+    # The dump is bgra with the X server's padding byte as alpha; conky's
+    # bars, graphs and boxes leave it 0, so rgb24 drops it or they vanish.
+    dump = p(EXPORT_CACHE) + "/panel.xwd"
+    try:
+        with open(dump, "wb") as f:
+            xwd = subprocess.run(["xwd", "-display", ":1", "-root", "-silent"],
+                                 stdout=f, stderr=subprocess.DEVNULL,
+                                 timeout=FAST_TIMEOUT, env=env, stdin=subprocess.DEVNULL)
+        if xwd.returncode != 0 or os.path.getsize(dump) == 0:
+            raise Unavailable("xwd gave nothing")
+        png = subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "xwd_pipe",
+                              "-i", dump, "-frames:v", "1", "-pix_fmt", "rgb24",
+                              "-f", "image2pipe",
+                              "-vcodec", "png", "-"],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             stdin=subprocess.DEVNULL, timeout=FAST_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise Unavailable("timeout")
+    except OSError as e:
+        raise Unavailable(str(e))
+    finally:
+        try:
+            os.unlink(dump)
+        except OSError:
+            pass
+    if not png.stdout.startswith(b"\x89PNG"):
+        raise ValueError("not a PNG")
+    return png.stdout
+
+
+def next_press(now):
+    try:
+        t = read_text(LAST_ACCEPTED).strip()
+    except Unavailable:
+        return None
+    if not t.isdigit():
+        raise ValueError("last-accepted not an epoch")
+    n = int(t) + 86400
+    return n if n > now else None
+
+
+# ---------------------------------------------------------------- slow job
+
+def split_byid(byid):
+    """ata-MODEL_SERIAL -> (model, serial)."""
+    name = byid
+    for pre in ("ata-", "scsi-", "nvme-"):
+        if name.startswith(pre):
+            name = name[len(pre):]
+    if "_" in name:
+        model, serial = name.rsplit("_", 1)
+        return model, serial
+    return name, ""
+
+
+def smart_state():
+    rows = {}
+    for line in read_text(SMART_STATE).splitlines():
+        f = line.split("\t")
+        if len(f) < 6:
+            continue
+        c = f[2].split(":")
+        sig = f[3].split("|")[0].replace("_", " ")
+
+        def n(i):
+            return int(c[i]) if len(c) > i and c[i].isdigit() else None
+        rows[f[0]] = {"realloc": n(1), "pending": n(2), "uncorr": n(3),
+                      "ruc": n(4), "last_test": sig if sig != "-" else None,
+                      "long_date": int(f[4]) if f[4].isdigit() else None,
+                      "temp": int(f[5]) if f[5].isdigit() else None}
+    return rows
+
+
+SELFTEST_RE = re.compile(
+    r"^#\s*(\d+)\s+(\S.*?)\s{2,}(\S.*?)\s{2,}(\d+%)\s+(\d+)\s+(\S+)\s*$")
+
+
+def smart_detail(text):
+    poh = None
+    log5 = []
+    for line in text.splitlines():
+        f = line.split()
+        if len(f) >= 10 and f[0] == "9" and f[1] == "Power_On_Hours":
+            if f[9].isdigit():
+                poh = int(f[9])
+        m = SELFTEST_RE.match(line)
+        if m and len(log5) < 5:
+            log5.append({"num": int(m.group(1)), "type": m.group(2),
+                         "status": m.group(3), "remaining": m.group(4),
+                         "life": int(m.group(5))})
+    if poh is None:
+        raise ValueError("no Power_On_Hours (standby or unreadable)")
+    return {"poh": poh, "log": log5}
+
+
+def drives_section(st, poll, now):
+    smart = guarded(st, "smart_state", smart_state) or {}
+    rows = []
+    for bay in poll["bays"]:
+        byid = poll["disks"].get(bay)
+        row = {"bay": bay, "empty": byid is None}
+        if byid is None:
+            rows.append(row)
+            continue
+        row["model"], row["serial"] = split_byid(byid)
+        row["byid"] = byid
+        row["alltime"] = poll.get("alltime", {}).get(bay)
+        row.update({k: v for k, v in smart.get(byid, {}).items()})
+        # Per-row failure: one drive's smartctl failing marks only its row.
+        name = "smartctl_" + bay
+        det = guarded(st, name, lambda: smart_detail(run(
+            name, ["smartctl", "-n", "standby", "-A", "-l", "selftest",
+                   "/dev/disk/by-id/" + byid], SLOW_TIMEOUT)))
+        if det:
+            row.update(det)
+        row["smart_since"] = None if st.state[name]["ok"] else \
+            (st.state[name]["since"] or 0)
+        rows.append(row)
+    return {"as_of": now, "rows": rows}
+
+
+def snapshots(text):
+    snaps = []
+    for line in lines_of(text):
+        f = line.split("\t")
+        if len(f) != 4 or "@" not in f[0]:
+            raise ValueError("bad snapshot line")
+        snaps.append((int(f[1]), f[0], int(f[2]), int(f[3])))
+    snaps.sort(reverse=True)
+    more = max(0, len(snaps) - CAP_SNAPS)
+    groups = {}
+    for creation, name, used, ref in snaps[:CAP_SNAPS]:
+        ds, snap = name.split("@", 1)
+        groups.setdefault(ds, []).append(
+            {"name": snap, "creation": creation, "used": used, "referenced": ref})
+    return {"datasets": [{"name": k, "snaps": groups[k]} for k in sorted(groups)],
+            "more": more}
+
+
+def pool_list(text):
+    f = lines_of(text)[0].split("\t")
+    if len(f) != 6:
+        raise ValueError("bad zpool list")
+    k = ["size", "alloc", "free", "frag", "cap"]
+    out = {k[i]: int(f[i]) for i in range(5) if f[i].isdigit()}
+    out["health"] = f[5]
+    return out
+
+
+def pool_vdevs(text):
+    rows, on = [], False
+    for line in text.splitlines():
+        if re.match(r"^\s+NAME\s+STATE\s+READ\s+WRITE\s+CKSUM", line):
+            on = True
+            continue
+        if on:
+            if not line.strip():
+                if rows:
+                    break
+                continue
+            body = line.lstrip("\t")
+            depth = (len(body) - len(body.lstrip(" "))) // 2
+            f = body.split()
+            if len(f) < 5:
+                rows.append({"depth": depth, "name": f[0],
+                             "state": f[1] if len(f) > 1 else ""})
+                continue
+            rows.append({"depth": depth, "name": f[0], "state": f[1],
+                         "read": int(f[2]), "write": int(f[3]), "cksum": int(f[4])})
+    if not rows:
+        raise ValueError("no vdev tree")
+    return rows
+
+
+def pool_datasets(text):
+    out = []
+    for line in lines_of(text):
+        f = line.split("\t")
+        if len(f) != 4:
+            raise ValueError("bad zfs list line")
+        out.append({"name": f[0], "used": int(f[1]), "avail": int(f[2]),
+                    "ratio": float(f[3].rstrip("x"))})
+    return out
+
+
+DOCTOR_SUMMARY = re.compile(r"^\d+ OK  \d+ FAIL.*rc \d+$")
+
+
+def doctor_rows(text):
+    rows, group, summary = [], None, None
+    for line in text.splitlines():
+        if summary is not None:
+            break                       # the closing disclaimer is dropped
+        if DOCTOR_SUMMARY.match(line):
+            summary = line
+            continue
+        if not line.strip():
+            continue
+        if not line.startswith(" "):
+            group = line.strip()        # a group title, not a row
+            continue
+        status = line[2:10].strip()
+        if status not in ("OK", "FAIL", "UNKNOWN"):
+            continue                    # note lines carry no status
+        rest = line[11:]
+        if len(rest) > 42 and rest[42] == " ":
+            item, detail = rest[:42].rstrip(), rest[43:]
+        else:
+            item, _, detail = rest.partition(" ")
+        rows.append({"group": group, "status": status, "item": item.strip(),
+                     "detail": detail.strip()})
+    if summary is None:
+        raise ValueError("no summary line")
+    return {"rows": rows, "summary": summary}
+
+
+def slow_job(now):
+    st = Status(p(EXPORT_CACHE) + "/slow-lastgood.json", now)
+    src = sources()
+    out = {"written": now}
+    poll = guarded(st, "poll", lambda: load_poll(now))
+    if poll:
+        out["drives"] = drives_section(st, poll, now)
+    else:
+        out["drives"] = {"as_of": now}
+    snaps = guarded(st, "snapshots", lambda: snapshots(
+        run("snapshots", src["snapshots"], SLOW_TIMEOUT)))
+    out["backups"] = dict(snaps or {}, as_of=now)
+    pool = {"as_of": now}
+    pl = guarded(st, "zpool_list", lambda: pool_list(
+        run("zpool_list", src["zpool_list"], SLOW_TIMEOUT)))
+    if pl:
+        pool.update(pl)
+    vd = guarded(st, "zpool_status", lambda: pool_vdevs(
+        run("zpool_status", src["zpool_status"], SLOW_TIMEOUT)))
+    if vd:
+        pool["vdevs"] = vd
+    ds = guarded(st, "zfs_list", lambda: pool_datasets(
+        run("zfs_list", src["zfs_list"], SLOW_TIMEOUT)))
+    if ds:
+        pool["datasets"] = ds
+    out["pool"] = pool
+    hl = guarded(st, "doctor", lambda: doctor_rows(
+        run("doctor", src["doctor"], SLOW_TIMEOUT)))
+    out["health"] = dict(hl or {}, as_of=now)
+    out["sources"] = st.state
+    write_atomic(p(EXPORT_CACHE) + "/slow.json", json.dumps(out), 0o600)
+    st.save()
+
+
+# ---------------------------------------------------------------- fast job
+
+def fast_job(now):
+    st = Status(p(EXPORT_CACHE) + "/fast-lastgood.json", now)
+    src = sources()
+    out = {"written": now}
+
+    png = guarded(st, "panel", panel_png)
+    if png:
+        write_atomic(p(EXPORT_DIR) + "/panel.png", png, 0o644)
+
+    poll = guarded(st, "poll", lambda: load_poll(now))
+    net = {}
+    if poll:
+        out["ts"] = poll["ts"]
+        out["events_unacked"] = poll.get("events_unacked")
+        net["conn_in"] = conn_rows(poll["conn_in"])
+        net["conn_out"] = conn_rows(poll["conn_out"])
+    hs = guarded(st, "wg", lambda: wg_handshake(run("wg", src["wg"], FAST_TIMEOUT)))
+    if hs is not None:
+        net["wg_handshake"] = hs
+    f2b = {}
+    for name in sorted(k for k in src if k.startswith("f2b_")):
+        n = guarded(st, name, lambda: f2b_banned(run(name, src[name], FAST_TIMEOUT)))
+        if n is not None:
+            f2b[name[4:]] = n
+    net["f2b"] = f2b
+    out["network"] = net
+
+    bk = guarded(st, "backup", lambda: lines_of(run("backup", src["backup"], FAST_TIMEOUT)))
+    out["backups"] = {"status": bk[:CAP_STATUS_LINES]} if bk else {}
+
+    scan = guarded(st, "scan", lambda: scan_line(run("scan", src["scan"], FAST_TIMEOUT)))
+    mt = guarded(st, "maint", lambda: maint_section(
+        run("maint", src["maint"], FAST_TIMEOUT), now))
+    maint = mt or {"next_window": next_0300(now)}
+    maint["window_running"] = os.path.exists(p(MAINT_RUNNING))
+    if scan:
+        maint["scan"] = scan
+    out["maintenance"] = maint
+
+    ev = guarded(st, "events", events_section)
+    out["events"] = ev or {}
+
+    power = {}
+    ups = guarded(st, "ups", lambda: ups_section(run("ups", src["ups"], FAST_TIMEOUT)))
+    if ups:
+        power.update(ups)
+    gate = guarded(st, "ups_gate", ups_gate)
+    if gate:
+        power.update(gate)
+    out["power"] = power
+
+    buttons = {}
+    pv = guarded(st, "preview", lambda: json.loads(
+        run("preview", src["preview"], FAST_TIMEOUT)))
+    if isinstance(pv, dict):
+        buttons["preview"] = pv
+    np_ = guarded(st, "last_accepted", lambda: next_press(now))
+    if np_ is not None:
+        buttons["next_press"] = np_
+    out["buttons"] = buttons
+
+    # Merge the slow job's sections (its own source states come with it).
+    try:
+        with open(p(EXPORT_CACHE) + "/slow.json", encoding="utf-8") as f:
+            slow = json.load(f)
+    except (OSError, ValueError):
+        slow = {}
+    for sec in ("drives", "pool", "health"):
+        if sec in slow:
+            out[sec] = slow[sec]
+    if "backups" in slow:
+        out["backups"] = dict(slow["backups"], **out["backups"])
+    sources_state = dict(slow.get("sources", {}))
+    sources_state.update(st.state)
+    out["sources"] = sources_state
+
+    allow = load_allowlist()
+    clean = filter_tree(out, "", allow)
+    data = fit(clean)
+    write_atomic(p(EXPORT_DIR) + "/export.json", data, 0o644)
+    st.save()
+
+
+# ---------------------------------------------------------------- allowlist
+
+def load_module(name):
+    """A shared module from ../lib/nas-stack/, by explicit path from this
+    script's real path: `python3 -I` ignores the script's directory, and a
+    repo checkout must load the repo's copy, never the installed one."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    path = os.path.join(here, "..", "lib", "nas-stack", name + ".py")
+    spec = importlib.util.spec_from_file_location("nas_stack_" + name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.dont_write_bytecode = True      # no __pycache__ beside the module
+    spec.loader.exec_module(mod)
+    return mod
+
+
+ALLOW = load_module("allowlist")
+
+
+def load_allowlist():
+    """Every section but `live` (see allowlist.py)."""
+    return ALLOW.load(p(ALLOWLIST))
+
+
+filter_tree = ALLOW.filter_tree
+
+
+def fit(tree):
+    """Serialise under EXPORT_MAX: halve the longest list (adding to its
+    `more` count) until it fits."""
+    while True:
+        data = json.dumps(tree, separators=(",", ":"), ensure_ascii=True)
+        if len(data) <= EXPORT_MAX:
+            return data
+        # (length, list holder, list key, holder of its `more` count)
+        cands = []
+        for sec, key in (("events", "lines"), ("network.conn_in", "rows"),
+                         ("network.conn_out", "rows")):
+            node = tree
+            for part in sec.split("."):
+                node = node.get(part) if isinstance(node, dict) else None
+            if isinstance(node, dict) and isinstance(node.get(key), list) and node[key]:
+                cands.append((len(node[key]), node, key, node))
+        bk = tree.get("backups")
+        if isinstance(bk, dict):
+            for ds in bk.get("datasets", []):
+                if ds.get("snaps"):
+                    cands.append((len(ds["snaps"]), ds, "snaps", bk))
+        if not cands:
+            # Nothing left to shorten: export the bare skeleton.
+            return json.dumps({"written": tree.get("written"), "oversize": True})
+        n, node, key, counter = max(cands, key=lambda c: c[0])
+        cut = (n + 1) // 2
+        node[key] = node[key][:n - cut]
+        counter["more"] = counter.get("more", 0) + cut
+
+
+# ---------------------------------------------------------------- output
+
+def write_atomic(path, data, mode):
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, mode)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.rename(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] not in ("fast", "slow"):
+        print("usage: nas-export fast|slow", file=sys.stderr)
+        return 2
+    job = sys.argv[1]
+    os.umask(0o022)
+    lock_path = p(EXPORT_CACHE) + "/" + job + ".lock"
+    lock = open(lock_path, "a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        log("%s run already in progress, exiting" % job)
+        return 0
+    now = int(os.environ.get("NAS_EXPORT_NOW", "0")) if TEST_ROOT else 0
+    now = now or int(time.time())
+    if job == "fast":
+        fast_job(now)
+    else:
+        slow_job(now)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

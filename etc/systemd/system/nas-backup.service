@@ -48,9 +48,7 @@ ExecStart=/usr/local/bin/nas-backup scheduled-run
 #      the flock -- so the weekly snapshot does not depend on the backup
 #      having had work to do.
 #   2) It is guaranteed to run LAST, after the rsync/send/prune pipeline, so
-#      it adds no I/O contention to the capture and the pool disks are
-#      already spun up (they park 30 min after idle; a standalone timer at
-#      any other hour would pay a fresh 8-drive wake for ~17 KB of metadata).
+#      it adds no I/O contention to the capture.
 #   3) One authoritative trigger. sanoid's own timer is MASKED, not merely
 #      disabled -- a package upgrade can re-enable a disabled unit, and two
 #      things taking the same weekly snapshot is ambiguity with no benefit

@@ -73,6 +73,7 @@ after() {  # after <pattern> <n>: the nth line following the first match
   awk -v p="$1" -v n="$2" 'f && ++c == n { print; exit } index($0, p) { f = 1 }' "$R/out"
 }
 trim() { sed 's/^ *//'; }
+nfail() { sed -n 's/^[0-9][0-9]* OK  \([0-9][0-9]*\) FAIL.*/\1/p' "$R/out"; }
 
 # ---------- D1: clock states ----------
 base; CLOCK_ANSWER=yes run
@@ -90,7 +91,10 @@ check D2 0 "$(has 'last beat:')" "fresh heartbeats print no hints"
 check D2b 0 "$(has 'MANIFEST ERROR')" "live manifest links are all valid"
 check D2c 0 "$(has 'blind spot')" "feeder symmetry still holds with =UNIT links"
 check D2d 0 "$(has 'nothing greys if it stops')" "no phantom declared-but-unregistered feeder"
-check D2e 0 "$(cat "$R/rc")" "all-fresh box exits 0 (so D7b's 1 is the typo's)"
+# The rest of the doctor reads the real box, so its exit code and FAIL
+# count belong to the box; only the rows this suite controls are asserted.
+check D2e 0 "$(grep -E '^  (FAIL|UNKNOWN)' "$R/out" | grep -cE ' clock |hb/')" \
+  "no FAIL or UNKNOWN on the clock or heartbeat rows"
 
 # ---------- D3: stale maint heartbeat -> three hints ----------
 base; echo 1794049203 > "$R/hb/maint"; run
@@ -122,10 +126,14 @@ check D6c "no service linked in the manifest -- cannot say more" "$(after 'hb/ma
 check D6d 0 "$(has 'blind spot')" "bare hb:@NAME still satisfies symmetry"
 
 # ---------- D7: link to an undeclared unit ----------
-base; copy_with 'hb:@smart=nas-events-smart.service' 'hb:@smart=nas-nonesuch.service' 1
+# D7b compares against a clean run taken just before, so a FAIL the real
+# box already has cannot make it pass.
+base; run; clean=$(nfail)
+copy_with 'hb:@smart=nas-events-smart.service' 'hb:@smart=nas-nonesuch.service' 1
 run
 check D7 1 "$(line 'manifest:smart' | grep -c 'links nas-nonesuch.service, which group B does not declare')" "typo'd unit is a manifest error"
-check D7b 1 "$(cat "$R/rc")" "and counts as a FAIL"
+check D7b "$((${clean:-0} + 1))" "$(nfail)" "and counts as exactly one more FAIL"
+check D7c 1 "$(cat "$R/rc")" "and the run exits 1"
 
 # ---------- D8: control group ----------
 base; run

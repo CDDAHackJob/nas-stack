@@ -1,0 +1,9 @@
+# Runtime settings for the GUI (nas-export, nas-web, nas-gui), rendered by
+# tools/install from the site values. Read by those programs; the site
+# values file itself has no live reader.
+NAS_WEB_PORT=@NAS_WEB_PORT@
+WG_IF=@WG_IF@
+UPS_NAME=@UPS_NAME@
+UPS_MODE_FILE=@UPS_MODE_FILE@
+UPS_CAP_FILE=@UPS_CAP_FILE@
+F2B_JAILS=@F2B_JAILS@

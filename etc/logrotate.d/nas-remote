@@ -1,0 +1,12 @@
+# GUI audit log: one line per handed-off press, at most one gate and one
+# handler refusal line per minute.
+/var/log/nas-remote/audit.log {
+	daily
+	maxsize 1M
+	rotate 14
+	compress
+	delaycompress
+	missingok
+	notifempty
+	create 0600 root root
+}

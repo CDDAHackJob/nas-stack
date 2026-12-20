@@ -1,0 +1,603 @@
+#!/usr/bin/python3 -I
+"""nas-remote-request -- run a GUI button press, if every guard passes.
+
+    nas-remote-request             drain both spools (nas-remote-request.service)
+    nas-remote-request --preview   print each button's guard result as JSON
+                                   (the fast exporter's refusal preview; reads
+                                   only: never writes, never runs a command)
+
+Spools: /run/nas-spool/web (written by nas-web) and /run/nas-spool/remote
+(written by the nas-remote gate). Every entry is removed before any parsing
+or guard work, so no entry can survive a pass: through the spool's dirfd,
+openat O_NOFOLLOW|O_NONBLOCK, fstat, read at most 32 bytes when it is a
+regular file owned by that spool's user, then unlinkat (a directory is
+emptied first, depth limited). Only then is the text matched exactly
+against the button list. A spool dir that fails its owner check is renamed
+aside into a root-only quarantine dir, recreated by systemd-tmpfiles, and
+logged.
+
+Guards fail closed: a source that is missing, stale, unparseable or times
+out refuses, with that guard's reason code. Order: the 24 h counter and
+the clock windows first (no forks), then NTP, in-progress (then
+unit-failed), scan/block, suspend/skip, owed, pool health, recency (scrub
+recency before scrub duration).
+
+An accepted press writes last-accepted first, then starts its command with
+`systemd-run --no-block` as a transient unit remote-press-<button>-<epoch>
+(never nas*, so nas-doctor's undeclared-unit pass does not flag it), and
+reports `handed off`: the task may still not run (see the operator
+manual's known limits). Audit: one line per handed-off press. Refusals only
+add to per-reason counters under /run/nas-remote; nas-remote-summary
+writes them to the audit log once a minute. Never the received bytes.
+
+Every source path and command comes from SOURCES. With
+NAS_REMOTE_TEST_ROOT set, paths are read and written under that root,
+commands are read from ROOT/cmd/<name> (ROOT/cmd/<name>.timeout simulates
+a timeout) and logged to ROOT/argv.log, and nothing is executed.
+NAS_REMOTE_NOW fakes the clock (local time follows TZ). NAS_REMOTE_TEST_PAUSE
+names a file: while it exists, the drain holds between its last directory
+scan and its exit (the mid-drain test).
+"""
+
+import errno
+import fcntl
+import json
+import os
+import pwd
+import re
+import stat
+import subprocess
+import sys
+import time
+
+TEST_ROOT = os.environ.get("NAS_REMOTE_TEST_ROOT", "")
+
+SPOOL = "/run/nas-spool"
+SPOOLS = (("web", "nas-web"), ("remote", "nas-remote"))
+TMPFILES_CONF = "/etc/tmpfiles.d/nas-gui.conf"
+STATE = "/var/lib/nas-remote"
+LAST_ACCEPTED = STATE + "/last-accepted"
+RUN_DIR = "/run/nas-remote"
+COUNTS = RUN_DIR + "/handler-counts"
+COUNTS_LOCK = RUN_DIR + "/handler-counts.lock"
+AUDIT = "/var/log/nas-remote/audit.log"
+LAST_ACTION = "/var/lib/nas-conky/export/last-action.json"
+MAINT_RUNNING = "/run/nas-maint.running"
+RUN_LOCK = "/var/lib/nas-maint/.run.lock"
+PROC_LOCKS = "/proc/locks"
+
+TIMEOUT = 10
+MAX_ENTRY = 32
+DRAIN_PASSES = 50
+DIR_DEPTH = 4
+DAY = 86400
+
+SOURCES = {
+    "maint": ["/usr/local/bin/nas-maint", "status"],
+    "backup": ["/usr/local/bin/nas-backup", "status"],
+    "scan": ["/usr/sbin/zpool", "status", "vault"],
+    "health": ["/usr/sbin/zpool", "list", "-H", "-o", "health", "vault"],
+    "snapshots": ["/usr/sbin/zfs", "list", "-H", "-o", "name", "-t",
+                  "snapshot", "-d", "1", "vault/os-backups/os-root"],
+    "ntp": ["/usr/bin/timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+    "unit_maint": ["/usr/bin/systemctl", "show", "-p", "ActiveState",
+                   "--value", "nas-maint.service"],
+    "unit_backup": ["/usr/bin/systemctl", "show", "-p", "ActiveState",
+                    "--value", "nas-backup.service"],
+}
+
+# Button: (command argv, task, kind). kind: queue, now or backup.
+BUTTONS = {
+    "scrub-queue": (["/usr/local/bin/nas-maint", "run", "scrub"], "scrub", "queue"),
+    "short-queue": (["/usr/local/bin/nas-maint", "run", "short"], "short", "queue"),
+    "scrub-now": (["/usr/local/bin/nas-maint", "run", "scrub", "--force"], "scrub", "now"),
+    "short-now": (["/usr/local/bin/nas-maint", "run", "short", "--force"], "short", "now"),
+    "backup-now": (["/usr/local/bin/nas-backup", "run", "--force"], None, "backup"),
+}
+ORDER = ["scrub-queue", "short-queue", "scrub-now", "short-now", "backup-now"]
+
+# Fixed audit text per button: never the received bytes.
+AUDIT_TEXT = {b: " ".join(os.path.basename(a) if i == 0 else a
+                          for i, a in enumerate(BUTTONS[b][0])) for b in BUTTONS}
+
+
+def p(path):
+    return TEST_ROOT + path if TEST_ROOT else path
+
+
+def log(msg):
+    print("nas-remote-request: " + msg, file=sys.stderr, flush=True)
+
+
+def now_epoch():
+    if TEST_ROOT and os.environ.get("NAS_REMOTE_NOW"):
+        return int(os.environ["NAS_REMOTE_NOW"])
+    return int(time.time())
+
+
+class Refuse(Exception):
+    def __init__(self, code):
+        Exception.__init__(self, code)
+        self.code = code
+
+
+def run(name, code):
+    """One source command's stdout; any failure refuses with `code`."""
+    argv = SOURCES[name]
+    if TEST_ROOT:
+        with open(TEST_ROOT + "/argv.log", "a", encoding="utf-8") as f:
+            f.write(json.dumps(argv) + "\n")
+        base = TEST_ROOT + "/cmd/" + name
+        if os.path.exists(base + ".timeout"):
+            raise Refuse(code)
+        try:
+            with open(base, encoding="utf-8") as f:
+                return f.read()
+        except OSError:
+            raise Refuse(code)
+    try:
+        r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+    except (subprocess.TimeoutExpired, OSError):
+        raise Refuse(code)
+    return r.stdout.decode("utf-8", "replace")
+
+
+# ------------------------------------------------------------------ guards
+
+class Context:
+    """Source outputs fetched once per pass, shared by every button."""
+
+    def __init__(self, now):
+        self.now = now
+        self.cache = {}
+
+    def get(self, name, code):
+        if name not in self.cache:
+            try:
+                self.cache[name] = ("ok", run(name, code))
+            except Refuse:
+                self.cache[name] = ("bad", None)
+        st, v = self.cache[name]
+        if st != "ok":
+            raise Refuse(code)
+        return v
+
+
+def lt(now):
+    return time.localtime(now)
+
+
+def next_0300(now):
+    t = lt(now)
+    for add in (0, 1, 2):
+        c = time.mktime((t.tm_year, t.tm_mon, t.tm_mday + add, 3, 0, 0, 0, 0, -1))
+        if c > now:
+            return c
+    raise Refuse("queue-night")
+
+
+def guard_counter(now):
+    try:
+        with open(p(LAST_ACCEPTED), encoding="utf-8") as f:
+            v = f.read().strip()
+    except OSError:
+        raise Refuse("counter")
+    if not v.isdigit():
+        raise Refuse("counter")
+    if now - int(v) < DAY:
+        raise Refuse("counter")
+
+
+def guard_clock(button, now):
+    kind = BUTTONS[button][2]
+    t = lt(now)
+    hm = t.tm_hour * 60 + t.tm_min
+    wd = t.tm_wday                          # Monday is 0
+    if hm < 6 * 60:
+        raise Refuse("night")
+    if kind == "now":
+        if not 6 * 60 <= hm < 18 * 60:
+            raise Refuse("now-window")
+        if (wd == 3 and hm >= 12 * 60) or (wd == 4 and hm < 6 * 60):
+            raise Refuse("thu-fri")
+    elif kind == "queue":
+        # A queued task runs in the NEXT 03:00 window: accepted only when
+        # that window falls on a Tuesday, Wednesday or Thursday.
+        if lt(next_0300(now)).tm_wday not in (1, 2, 3):
+            raise Refuse("queue-night")
+    elif kind == "backup":
+        if wd != 0 or hm < 6 * 60:
+            raise Refuse("backup-window")
+
+
+def guard_ntp(ctx):
+    if ctx.get("ntp", "ntp") != "yes\n":
+        raise Refuse("ntp")
+
+
+def guard_in_progress(ctx):
+    if os.path.lexists(p(MAINT_RUNNING)):
+        raise Refuse("in-progress")
+    try:
+        s = os.stat(p(RUN_LOCK))
+        with open(p(PROC_LOCKS), encoding="ascii") as f:
+            locks = f.read()
+    except (OSError, ValueError):
+        raise Refuse("in-progress")
+    ident = "%02x:%02x:%d" % (os.major(s.st_dev), os.minor(s.st_dev), s.st_ino)
+    for line in locks.splitlines():
+        if ident in line.split():
+            raise Refuse("in-progress")
+    failed = False
+    for unit in ("unit_maint", "unit_backup"):
+        v = ctx.get(unit, "in-progress")
+        if v == "failed\n":
+            failed = True
+        elif v != "inactive\n":
+            raise Refuse("in-progress")
+    if failed:
+        raise Refuse("unit-failed")
+
+
+def guard_scan(ctx):
+    scan = scan_line(ctx.get("scan", "scan"), "scan")
+    if "in progress" in scan:
+        raise Refuse("scan")
+    for line in ctx.get("maint", "scan").splitlines():
+        if line.startswith("blocked:") or line.startswith("note:"):
+            raise Refuse("scan")
+
+
+def scan_line(text, code):
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("scan: "):
+            return s
+    raise Refuse(code)
+
+
+TASK_LINE = r"^%s: next due \d{4}-\d{2}-\d{2} \d{2}:\d{2}$"
+
+
+def task_lines(ctx, code):
+    lines = {}
+    for line in ctx.get("maint", code).splitlines():
+        m = re.match(r"^(short|scrub|long): ", line)
+        if m:
+            lines[m.group(1)] = line
+    if set(lines) != {"short", "scrub", "long"}:
+        raise Refuse(code)
+    return lines
+
+
+def guard_suspend(button, ctx):
+    _, task, kind = BUTTONS[button]
+    if kind == "backup":
+        st = None
+        disp = None
+        for line in ctx.get("backup", "suspended").splitlines():
+            if line.startswith("status "):
+                st = line
+            m = re.match(r"^last-closed anchor  : .*\(([a-z-]+)\)$", line)
+            if m:
+                disp = m.group(1)
+        if st != "status              : not suspended" or disp is None or disp == "skipped":
+            raise Refuse("suspended")
+        return
+    lines = task_lines(ctx, "suspended")
+    if not re.match(TASK_LINE % task, lines[task]):
+        raise Refuse("suspended")
+    if kind == "queue":
+        for t, line in lines.items():
+            if " -- suspended until " in line:
+                raise Refuse("maint-suspended")
+
+
+def guard_owed(ctx, kind):
+    # A queued task runs at the next 03:00 window ("owed tonight"); a now
+    # press runs at once ("owed now"). A status without the line refuses.
+    label = "owed now:" if kind == "now" else "owed tonight:"
+    found = [l for l in ctx.get("maint", "owed").splitlines() if l.startswith(label)]
+    if found != [label + " nothing"]:
+        raise Refuse("owed")
+
+
+def guard_pool(ctx):
+    if ctx.get("health", "pool") != "ONLINE\n":
+        raise Refuse("pool")
+
+
+SCRUB_LINE = re.compile(
+    r"^scan: scrub repaired \S+ in (\d+):(\d{2}):(\d{2}) with \d+ errors on (.+)$")
+
+
+def guard_scrub(ctx, now):
+    m = SCRUB_LINE.match(scan_line(ctx.get("scan", "scrub-recent"), "scrub-recent"))
+    if not m:
+        raise Refuse("scrub-recent")
+    try:
+        done = time.mktime(time.strptime(m.group(4), "%a %b %d %H:%M:%S %Y"))
+    except ValueError:
+        raise Refuse("scrub-recent")
+    if now - done < 7 * DAY:
+        raise Refuse("scrub-recent")
+    h, mi, s = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if h * 3600 + mi * 60 + s >= 4 * 3600:
+        raise Refuse("scrub-duration")
+
+
+TAG = re.compile(r"^vault/os-backups/os-root@(\d{4}-\d{2}-\d{2}T\d{6})$")
+
+
+def guard_backup(ctx, now):
+    tags = [m.group(1) for m in (TAG.match(l) for l in
+                                 ctx.get("snapshots", "backup-recent").splitlines()) if m]
+    if not tags:
+        raise Refuse("backup-recent")
+    try:
+        newest = time.mktime(time.strptime(max(tags), "%Y-%m-%dT%H%M%S"))
+    except ValueError:
+        raise Refuse("backup-recent")
+    if now - newest < 7 * DAY:
+        raise Refuse("backup-recent")
+
+
+def evaluate(button, ctx):
+    """'allowed' or the first refusal's reason code, in the fixed order."""
+    now = ctx.now
+    _, task, kind = BUTTONS[button]
+    try:
+        guard_counter(now)
+        guard_clock(button, now)
+        guard_ntp(ctx)
+        guard_in_progress(ctx)
+        guard_scan(ctx)
+        guard_suspend(button, ctx)
+        if kind != "backup":
+            guard_owed(ctx, kind)
+            guard_pool(ctx)
+        if button in ("scrub-queue", "scrub-now"):
+            guard_scrub(ctx, now)
+        if kind == "backup":
+            guard_backup(ctx, now)
+    except Refuse as r:
+        return r.code
+    return "allowed"
+
+
+# ------------------------------------------------------------------ spool
+
+def spool_uid(user):
+    env = os.environ.get("NAS_REMOTE_TEST_UID_" + user.replace("-", "_").upper())
+    if TEST_ROOT and env:
+        return int(env)
+    try:
+        return pwd.getpwnam(user).pw_uid
+    except KeyError:
+        return None
+
+
+def remove_entry(dirfd, name, depth):
+    """Remove one entry (a directory emptied first, depth limited)."""
+    try:
+        st = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(st.st_mode):
+        if depth >= DIR_DEPTH:
+            raise OSError(errno.ELOOP, "spool directory too deep")
+        sub = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dirfd)
+        try:
+            for n in os.listdir(sub):
+                remove_entry(sub, n, depth + 1)
+        finally:
+            os.close(sub)
+        os.rmdir(name, dir_fd=dirfd)
+    else:
+        os.unlink(name, dir_fd=dirfd)
+
+
+def take_entry(dirfd, name, uid):
+    """Read (at most 32 bytes, only from a regular file owned by uid), then
+    remove. Returns the bytes, or None."""
+    data = None
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dirfd)
+    except OSError:
+        fd = None                           # a symlink (ELOOP) or worse
+    if fd is not None:
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode) and st.st_uid == uid and st.st_size <= MAX_ENTRY:
+                data = os.read(fd, MAX_ENTRY)
+        except OSError:
+            data = None
+        finally:
+            os.close(fd)
+    remove_entry(dirfd, name, 0)
+    return data
+
+
+def quarantine(name, why):
+    q = "%s/quarantine-%s-%d" % (p(SPOOL), name, time.time_ns())
+    log("spool %s fails its check (%s): moved aside to %s" % (name, why, q))
+    os.mkdir(q, 0o700)
+    os.rename(p(SPOOL) + "/" + name, q + "/" + name)
+    argv = ["/usr/bin/systemd-tmpfiles", "--create", TMPFILES_CONF]
+    if TEST_ROOT:
+        with open(TEST_ROOT + "/argv.log", "a", encoding="utf-8") as f:
+            f.write(json.dumps(argv) + "\n")
+    else:
+        subprocess.run(argv, stdin=subprocess.DEVNULL, timeout=TIMEOUT)
+
+
+def drain_once(name, user):
+    """One pass over one spool. Returns (words, entries seen)."""
+    uid = spool_uid(user)
+    path = p(SPOOL) + "/" + name
+    try:
+        dirfd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return [], 0
+    except OSError as e:
+        quarantine(name, "not a plain directory: %s" % e.strerror)
+        return [], 1
+    words, seen = [], 0
+    try:
+        st = os.fstat(dirfd)
+        if uid is None or st.st_uid != uid or stat.S_IMODE(st.st_mode) != 0o700:
+            os.close(dirfd)
+            dirfd = None
+            quarantine(name, "owner or mode")
+            return [], 1
+        for entry in os.listdir(dirfd):
+            seen += 1
+            try:
+                data = take_entry(dirfd, entry, uid)
+            except OSError as e:
+                os.close(dirfd)
+                dirfd = None
+                quarantine(name, "entry not removable: %s" % e.strerror)
+                return words, seen
+            if data is not None:
+                words.append(data)
+    finally:
+        if dirfd is not None:
+            os.close(dirfd)
+    return words, seen
+
+
+def match_button(data):
+    """Exact match only: the button word, optionally one trailing newline."""
+    for b in BUTTONS:
+        if data == b.encode() or data == b.encode() + b"\n":
+            return b
+    return None
+
+
+# ------------------------------------------------------------------ outputs
+
+def write_atomic(path, text, mode):
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, mode)
+    os.rename(tmp, path)
+
+
+def last_action(record, now, button, code=None):
+    try:
+        with open(p(LAST_ACTION), encoding="utf-8") as f:
+            cur = json.load(f)
+        if not isinstance(cur, dict):
+            cur = {}
+    except (OSError, ValueError):
+        cur = {}
+    out = {k: cur[k] for k in ("handed_off", "refused") if isinstance(cur.get(k), dict)}
+    rec = {"button": button, "time": now}
+    if code:
+        rec["code"] = code
+    out[record] = rec
+    write_atomic(p(LAST_ACTION), json.dumps(out), 0o644)
+
+
+def audit(line):
+    with open(p(AUDIT), "a", encoding="utf-8") as f:
+        f.write(time.strftime("%Y-%m-%dT%H:%M:%S%z ") + line + "\n")
+
+
+def count_refusal(code):
+    os.makedirs(p(RUN_DIR), 0o700, exist_ok=True)
+    with open(p(COUNTS_LOCK), "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            with open(p(COUNTS), encoding="utf-8") as f:
+                counts = json.load(f)
+            if not isinstance(counts, dict):
+                counts = {}
+        except (OSError, ValueError):
+            counts = {}
+        counts[code] = int(counts.get(code, 0)) + 1
+        write_atomic(p(COUNTS), json.dumps(counts), 0o600)
+
+
+def hand_off(button, spool, now):
+    argv, _, _ = BUTTONS[button]
+    # The counter is spent before the command starts: a failed start
+    # still uses the day's press (fail safe, never a second try).
+    write_atomic(p(LAST_ACCEPTED), "%d\n" % now, 0o644)
+    unit = "remote-press-%s-%d" % (button, now)
+    cmd = ["/usr/bin/systemd-run", "--no-block", "--quiet", "--unit=" + unit,
+           "--description=GUI button " + button, "--"] + argv
+    if TEST_ROOT:
+        with open(TEST_ROOT + "/argv.log", "a", encoding="utf-8") as f:
+            f.write(json.dumps(cmd) + "\n")
+        ok = not os.path.exists(TEST_ROOT + "/cmd/systemd-run.fail")
+    else:
+        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=TIMEOUT)
+        ok = r.returncode == 0
+    if not ok:
+        log("systemd-run failed for %s" % button)
+    audit("handed off %s: %s (spool %s)%s" % (
+        button, AUDIT_TEXT[button], spool, "" if ok else " -- start FAILED"))
+    last_action("handed_off", now, button)
+
+
+def handle(button, spool):
+    ctx = Context(now_epoch())
+    code = evaluate(button, ctx)
+    if code == "allowed":
+        hand_off(button, spool, ctx.now)
+    else:
+        count_refusal(code)
+        last_action("refused", ctx.now, button, code)
+
+
+def drain():
+    # Test hook, live too: only root can set the unit's environment (a
+    # runtime drop-in, opt/nas-gui/LIVE_SPOOL_TEST.sh), and it only delays.
+    pause = os.environ.get("NAS_REMOTE_TEST_PAUSE")
+    for _ in range(DRAIN_PASSES):
+        total = 0
+        for name, user in SPOOLS:
+            words, seen = drain_once(name, user)
+            total += seen
+            for data in words:
+                b = match_button(data)
+                if b is None:
+                    count_refusal("unknown")
+                else:
+                    handle(b, name)
+        if total == 0:
+            if pause:
+                # Test hook: hold between the last scan and the exit.
+                while os.path.exists(pause):
+                    time.sleep(0.1)
+            return 0
+    log("spools still not empty after %d passes" % DRAIN_PASSES)
+    return 1
+
+
+def preview():
+    ctx = Context(now_epoch())
+    print(json.dumps({b: evaluate(b, ctx) for b in ORDER}))
+    return 0
+
+
+def main():
+    os.umask(0o022)
+    if sys.argv[1:] == ["--preview"]:
+        return preview()
+    if sys.argv[1:]:
+        print("usage: nas-remote-request [--preview]", file=sys.stderr)
+        return 2
+    return drain()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=NAS status
+Comment=Status panel, detail tabs and guarded maintenance buttons
+Exec=/usr/local/bin/nas-gui
+Terminal=false
+Categories=System;Monitor;

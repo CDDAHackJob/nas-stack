@@ -1,0 +1,306 @@
+#!/usr/bin/python3 -I
+"""nas-remote-gate -- the only thing a nas-remote SSH session can run.
+
+sshd_remote_config's ForceCommand runs this (as nas-remote) for every
+session. It reads SSH_ORIGINAL_COMMAND and accepts exactly one allowlisted
+word: no shell, no arguments, nothing over 32 bytes.
+
+    get-all          export.json, panel.png, last-action.json, each as
+                     "<name> <length>\\n" followed by that many bytes
+    get-export       export.json
+    get-panel        panel.png
+    get-last-action  last-action.json
+    watch            a stream in the get-all framing until the client goes
+                     (see watch() below)
+    <button>         queue a press: prints `queued` once the request is
+                     renamed into the spool, `busy` if one is pending
+
+Rate limit: a token bucket (capacity 10, refill 1 per second) in a state
+file in remote-tmp/ under flock, because one TCP connection can carry many
+sequential sessions. Excess prints `busy` and exits without touching the
+spool. The gate never writes a log: refusals (rate, unknown, oversize)
+only add to counters in the same state file; nas-remote-summary (root)
+writes them to the audit log once a minute. Never the received bytes.
+`watch` starts, cap ends and slot refusals go to a separate `streams` map
+in that file, which the summary writes as its own line.
+"""
+
+import fcntl
+import importlib.util
+import json
+import os
+import sys
+import time
+
+TEST_ROOT = os.environ.get("NAS_GATE_TEST_ROOT", "")
+
+EXPORT = "/var/lib/nas-conky/export"
+SPOOL = "/run/nas-spool/remote"
+TMP = "/run/nas-spool/remote-tmp"
+STATE = "gate-state"
+LOCK = "gate.lock"
+
+CAPACITY = 10.0
+REFILL = 1.0            # tokens per second
+MAX_WORD = 32
+
+FILES = {"get-export": "export.json", "get-panel": "panel.png",
+         "get-last-action": "last-action.json"}
+LIVE = "/run/nas-live/live.json"
+ALLOWLIST = "/opt/nas-gui/export-allowlist"
+
+WATCH_SLOTS = ("watch-slot.1", "watch-slot.2")   # at most 2 streams at once
+WATCH_CAP = 900         # gate seconds; the helper reopens on demand
+WATCH_KEEPALIVE = 10    # gate seconds with nothing sent: a clock frame
+BUTTONS = ("scrub-queue", "short-queue", "scrub-now", "short-now", "backup-now")
+
+
+def p(path):
+    return TEST_ROOT + path if TEST_ROOT else path
+
+
+def clock():
+    if TEST_ROOT and os.environ.get("NAS_GATE_TEST_CLOCK"):
+        return float(os.environ["NAS_GATE_TEST_CLOCK"])
+    return time.monotonic()     # system-wide; /run is lost on reboot anyway
+
+
+def out(data):
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+
+
+def with_state(fn):
+    """Run fn(state) under the gate's flock; state is saved after."""
+    dfd = os.open(p(TMP), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        lfd = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_EX)
+            try:
+                sfd = os.open(STATE, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+                with os.fdopen(sfd, encoding="utf-8") as f:
+                    state = json.load(f)
+                if not isinstance(state, dict):
+                    state = {}
+            except (OSError, ValueError):
+                state = {}
+            result = fn(state)
+            tmp = "%s.%d" % (STATE, os.getpid())
+            wfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                          0o600, dir_fd=dfd)
+            with os.fdopen(wfd, "w", encoding="utf-8") as f:
+                json.dump(state, f)
+            os.rename(tmp, STATE, src_dir_fd=dfd, dst_dir_fd=dfd)
+            return result
+        finally:
+            os.close(lfd)
+    finally:
+        os.close(dfd)
+
+
+def take_token(state):
+    now = clock()
+    tokens = state.get("tokens", CAPACITY)
+    last = state.get("t", now)
+    if not isinstance(tokens, (int, float)) or not isinstance(last, (int, float)) or last > now:
+        tokens, last = CAPACITY, now
+    tokens = min(CAPACITY, tokens + (now - last) * REFILL)
+    state["t"] = now
+    if tokens >= 1.0:
+        state["tokens"] = tokens - 1.0
+        return True
+    state["tokens"] = tokens
+    count(state, "rate")
+    return False
+
+
+def count(state, reason):
+    c = state.get("counts")
+    if not isinstance(c, dict):
+        c = state["counts"] = {}
+    c[reason] = int(c.get(reason, 0)) + 1
+
+
+def refuse(reason):
+    with_state(lambda s: count(s, reason))
+    out(b"refused\n")
+    return 1
+
+
+def read_export(name):
+    try:
+        with open(p(EXPORT) + "/" + name, "rb") as f:
+            return f.read()
+    except OSError:
+        return b""
+
+
+def queue(word):
+    dfd = os.open(p(SPOOL), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if os.listdir(dfd):
+            out(b"busy\n")      # at most one pending request
+            return 0
+    finally:
+        os.close(dfd)
+    name = "%d.%d" % (time.time_ns(), os.getpid())
+    tmp = p(TMP) + "/req." + name
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as f:
+        f.write(word)
+    os.rename(tmp, p(SPOOL) + "/" + name)
+    out(b"queued\n")
+    return 0
+
+
+def stream_count(state, event):
+    c = state.get("streams")
+    if not isinstance(c, dict):
+        c = state["streams"] = {}
+    c[event] = int(c.get(event, 0)) + 1
+
+
+def gate_second():
+    """Length of one gate second: 1.0, or NAS_GATE_TEST_SECOND in a test,
+    so the keepalive and the cap run in seconds."""
+    if TEST_ROOT and os.environ.get("NAS_GATE_TEST_SECOND"):
+        return float(os.environ["NAS_GATE_TEST_SECOND"])
+    return 1.0
+
+
+def load_allowlist_module():
+    """allowlist.py by explicit path from this script's real path
+    (../lib/nas-stack/): `python3 -I` ignores the script's directory."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    path = os.path.join(here, "..", "lib", "nas-stack", "allowlist.py")
+    spec = importlib.util.spec_from_file_location("nas_stack_allowlist", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.dont_write_bytecode = True      # no __pycache__ beside the module
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def read_live():
+    """poll.lua's live record, or None when missing or not a record."""
+    try:
+        with open(p(LIVE), "rb") as f:
+            rec = json.loads(f.read())
+    except (OSError, ValueError):
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
+def frame(name, data):
+    out(("%s %d\n" % (name, len(data))).encode() + data)
+
+
+def watch():
+    """Stream frames "<name> <length>\\n<bytes>" (the get-all framing):
+    first export.json, panel.png, last-action.json, then a clock frame and
+    live.json; then once a gate second, live.json (with a clock frame
+    before it) when its seq changed and each export file when its mtime
+    changed; a clock frame alone after WATCH_KEEPALIVE gate seconds with
+    nothing sent, so the session never idles into ChannelTimeout and the
+    helper always has box time. Ends at WATCH_CAP or on a write error
+    (client gone). A third concurrent stream gets `busy`."""
+    dfd = os.open(p(TMP), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    slot = None
+    for name in WATCH_SLOTS:
+        fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            slot = fd
+            break
+        except OSError:
+            os.close(fd)
+    os.close(dfd)
+    if slot is None:
+        with_state(lambda s: stream_count(s, "busy"))
+        out(b"busy\n")
+        return 1
+    with_state(lambda s: stream_count(s, "start"))
+    al = load_allowlist_module()
+    rules = al.load(p(ALLOWLIST), live=True)
+    second = gate_second()
+    start = time.monotonic()
+    names = ("export.json", "panel.png", "last-action.json")
+
+    def mtime(name):
+        try:
+            return os.stat(p(EXPORT) + "/" + name).st_mtime_ns
+        except OSError:
+            return None
+
+    def seq_of(rec):
+        return rec.get("seq") if rec is not None else None
+
+    def send_live(rec):
+        """A clock frame, then the filtered record (empty when none)."""
+        data = b""
+        if rec is not None:
+            clean = al.filter_tree({"live": rec}, "", rules).get("live", {})
+            data = json.dumps(clean, separators=(",", ":")).encode()
+        frame("clock", b"%.3f" % time.time())
+        frame("live.json", data)
+        return seq_of(rec)
+
+    try:
+        seen = {}
+        for name in names:
+            seen[name] = mtime(name)
+            frame(name, read_export(name))
+        last_seq = send_live(read_live())
+        last_sent = time.monotonic()
+        while True:
+            time.sleep(second)
+            now = time.monotonic()
+            if (now - start) / second >= WATCH_CAP:
+                with_state(lambda s: stream_count(s, "cap"))
+                return 0
+            sent = False
+            for name in names:
+                m = mtime(name)
+                if m != seen[name]:
+                    seen[name] = m
+                    frame(name, read_export(name))
+                    sent = True
+            rec = read_live()
+            if seq_of(rec) != last_seq:
+                last_seq = send_live(rec)
+                sent = True
+            if sent:
+                last_sent = now
+            elif (now - last_sent) / second >= WATCH_KEEPALIVE:
+                frame("clock", b"%.3f" % time.time())
+                last_sent = now
+    except OSError:
+        # Client gone (EPIPE). Leave without flushing what is left.
+        os._exit(0)
+
+
+def main():
+    os.umask(0o077)
+    word = os.environ.get("SSH_ORIGINAL_COMMAND")
+    if not with_state(take_token):
+        out(b"busy\n")
+        return 1
+    if word is None or len(word.encode("utf-8", "replace")) > MAX_WORD:
+        return refuse("oversize" if word is not None else "unknown")
+    if word == "get-all":
+        for name in ("export.json", "panel.png", "last-action.json"):
+            data = read_export(name)
+            out(("%s %d\n" % (name, len(data))).encode() + data)
+        return 0
+    if word in FILES:
+        out(read_export(FILES[word]))
+        return 0
+    if word == "watch":
+        return watch()
+    if word in BUTTONS:
+        return queue(word)
+    return refuse("unknown")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

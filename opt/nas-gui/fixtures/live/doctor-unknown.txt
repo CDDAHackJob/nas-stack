@@ -1,0 +1,114 @@
+zfs substrate
+  OK       vault                                      imported (ONLINE)
+  OK       vault                                      compression=zstd-3
+  OK       vault/games                                present
+  OK       vault/public                               present
+  OK       vault/users                                present
+  OK       vault/os-backups                           present
+  OK       vault/os-backups/os-root                   present, quota 235G
+  OK       vault/os-backups/baseline                  present, quota 10G
+  OK       vault/home-virt                            present, quota 2T
+  OK       vault/git                                  present, quota 500G
+  OK       vault/users/usergg                         present
+  OK       vault/users/userh                          present
+  OK       vault/users/user                           present
+  OK       zfs_arc_max (live)                         10737418240
+  OK       zfs_arc_max (config)                       10737418240
+
+dependencies
+  OK       zpool                                      on PATH: /usr/sbin/zpool
+  OK       zfs                                        on PATH: /usr/sbin/zfs
+  OK       smartctl                                   on PATH: /usr/sbin/smartctl
+  OK       timedatectl                                on PATH: /usr/bin/timedatectl
+  OK       flock                                      on PATH: /usr/bin/flock
+  OK       conky                                      on PATH: /usr/local/bin/conky
+  OK       Xvfb                                       on PATH: /usr/bin/Xvfb
+  OK       luac5.1                                    on PATH: /usr/bin/luac5.1
+  OK       sanoid                                     on PATH: /usr/sbin/sanoid
+
+executables
+  OK       /usr/local/bin/nas-maint                   executable
+  OK       /usr/local/bin/nas-maint-finalize          executable
+  OK       /usr/local/bin/nas-feed-zpool              executable
+  OK       /usr/local/bin/nas-feed-smart              executable
+  OK       /usr/local/bin/nas-fanctl                  executable
+  OK       /usr/local/bin/nas-fbcopy                  executable
+  OK       /usr/local/bin/nas-backup                  executable
+  OK       /usr/local/bin/nas-doctor                  executable
+
+units
+  OK       nas-xvfb.service                           active, enabled
+  OK       nas-fbcopy.service                         active, enabled
+  OK       nas-conky.service                          active, enabled
+  OK       nas-fanctl.service                         active, enabled
+  OK       nas-maint.timer                            active, enabled, next Sat 2026-12-19 03:00:00 PST
+  OK       nas-events-zpool.timer                     active, enabled, next Fri 2026-12-18 03:46:00 PST
+  OK       nas-events-smart.timer                     active, enabled, next Fri 2026-12-18 03:50:00 PST
+  OK       nas-backup.timer                           active, enabled, next Sat 2026-12-19 03:30:00 PST
+  OK       nas-events-zpool.service                   inactive -- idle-by-design, ok either way
+  OK       nas-events-smart.service                   inactive -- idle-by-design, ok either way
+  OK       nas-maint.service                          inactive -- idle-by-design, ok either way
+  OK       nas-backup.service                         inactive -- idle-by-design, ok either way
+  OK       nas-maint.service                          ExecStart carries 'scheduled-run'
+  OK       nas-backup.service                         ExecStart carries 'scheduled-run'
+  OK       sanoid.timer                               masked, as declared
+  OK       forgejo.service                            active, enabled
+  OK       wg-quick@wg0.service                       active, enabled
+
+live config
+  OK       /opt/nas-conky/nas-panel.conf              present, non-empty
+  OK       /opt/nas-conky/poll.lua                    present, luac5.1 -p passes (5.1 parse only; conky runs 5.4)
+  OK       /etc/tmpfiles.d/nas-conky.conf             present, non-empty
+  OK       /etc/sanoid/sanoid.conf                    present, non-empty
+  OK       /etc/nas-stack/site/conn-whitelist.conf    present, non-empty
+  OK       /etc/nas-stack/site/nvme-disks             present, non-empty
+  OK       /etc/nas-stack/site/admin-user             present, non-empty
+  OK       /etc/nas-stack/site/doctor-manifest        present, non-empty
+  OK       /etc/nas-stack/site/values                 present, non-empty
+  UNKNOWN  /etc/hostname                              unknown expect keyword: bogus
+
+state tree
+  OK       /var/lib/nas-conky                         dir, mode 755
+  OK       /var/lib/nas-conky/heartbeats              dir, mode 755
+  OK       /var/lib/nas-conky/active                  dir, mode 755
+  OK       /var/lib/nas-maint                         dir, mode 755
+  OK       /var/lib/nas-maint/state                   present, non-empty
+  OK       /var/lib/nas-conky/events-status           present, non-empty
+  OK       /var/lib/nas-conky/feed-zpool.state        present, non-empty
+  OK       /var/lib/nas-conky/feed-smart.state        present, non-empty
+  OK       /var/lib/nas-conky/pool-state              present, non-empty
+  OK       /var/lib/nas-conky/hddtemps                present, non-empty
+  OK       /var/lib/nas-conky/maint-next              present, non-empty
+  OK       /var/lib/nas-conky/maint-scrub             present, non-empty
+  OK       /var/lib/nas-conky/maint-dskchk            present, non-empty
+  OK       /var/lib/nas-conky/feed-smart.drivecount   present, non-empty
+  OK       /var/lib/nas-conky/health-events.log       present
+  OK       /var/lib/nas-backup                        dir, mode 755
+  OK       /var/lib/nas-conky/backup-last             present, non-empty
+
+freshness
+  OK       clock                                      NTP-synchronized
+  OK       /var/lib/nas-conky/heartbeats/zpool        22s old (max 180s)
+  OK       /var/lib/nas-conky/heartbeats/smart        20s old (max 1800s)
+  OK       /var/lib/nas-conky/heartbeats/maint        2717s old (max 108000s)
+  OK       /var/lib/nas-conky/events-status           13s old (max 120s)
+  OK       /var/lib/nas-conky/pool-state              22s old (max 180s)
+
+driver
+  OK       beadaDRM module                            loaded
+  OK       beadadrm DKMS                              installed for 6.12.118+deb12-amd64
+  OK       panel fbdev                                beadadrmfb at fb1
+  OK       panel DRM connector                        card1-USB-1: connected, enabled
+
+pending (expected absent -- control group)
+  OK       /usr/local/bin/clear-events                absent, as expected
+
+undeclared (surprise pass)
+  OK       surprise pass                              every live nas unit and binary is declared
+
+87 OK  0 FAIL  1 UNKNOWN(error)   rc 3
+
+This checks that files are present and services are in the right state.
+It does NOT prove the system works -- in particular it cannot see the
+panel. Every unit here can be green while the panel is dark or frozen;
+only looking at it, or an fbdump, settles that.

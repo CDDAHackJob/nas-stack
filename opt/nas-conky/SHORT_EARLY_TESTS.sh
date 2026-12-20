@@ -81,7 +81,7 @@ check S1b "2026-12-20 03:00" "$(next_due)" "next due Dec 20"
 echo "S2: forced short on Saturday fulfils Sunday early"
 at '2026-12-19 10:00'; seed "$SUN13"; window_short
 check S2 "$SUN20" "$(anchor)" "closes Dec 20, a day ahead (control)"
-check S2b "$SUN20" "$(anchor)" "a fresh load keeps the future anchor (guard)"
+check S2b "short_anchor_ts: $SUN20" "$(grep '^short_anchor_ts:' "$R/maint/state")" "written to the state file (S2 reads it back through the guard)"
 check S2c "2026-12-27 03:00" "$(next_due)" "next due Dec 27 (control)"
 at '2026-12-20 03:00:05'
 check S2d 0 "$(owed_short)" "Sunday's window has nothing owed (control)"
@@ -120,7 +120,7 @@ check S7b "$SUN20" "$(anchor)" "17 h ahead is legitimate"
 echo "S8: DST -- the closed Sunday is 03:00 local"
 at '2026-10-31 03:30'; seed "$(ep '2026-10-25 03:00')"; window_short
 check S8 "$(ep '2026-11-01 03:00')" "$(anchor)" "fall back: Sun Nov 1 03:00 PST"
-check S8b "$(ep '2026-11-01 03:00')" "$(anchor)" "25 h ahead passes the guard"
+check S8b "short_anchor_ts: $(ep '2026-11-01 03:00')" "$(grep '^short_anchor_ts:' "$R/maint/state")" "written to the state file 25 h ahead (S8 reads it back through the guard)"
 at '2026-11-01 03:00:05'
 check S8c 0 "$(owed_short)" "and that Sunday has nothing owed"
 at '2026-03-07 10:00'; seed "$(ep '2026-03-01 03:00')"; window_short

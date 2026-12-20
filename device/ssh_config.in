@@ -1,0 +1,29 @@
+# ssh config for nas-remote-helper, rendered by `tools/install --device
+# DIR` from the site values and copied to ~/.config/nas-gui/ssh_config on
+# the device. One pinned host key (HostKeyAlias) covers LAN and tunnel;
+# pin it over the LAN first (operator manual, device enrolment).
+Host nas-lan
+	HostName @LAN_ADDR@
+	ConnectTimeout 2
+
+Host nas-wg
+	HostName @WG_ADDR@
+
+Host nas-lan nas-wg
+	Port 2223
+	User nas-remote
+	HostKeyAlias nas-stack
+	StrictHostKeyChecking yes
+	UserKnownHostsFile ~/.config/nas-gui/known_hosts
+	IdentitiesOnly yes
+	IdentityFile ~/.config/nas-gui/id_ed25519
+	BatchMode yes
+	ControlMaster no
+	ForwardAgent no
+	ForwardX11 no
+	ClearAllForwardings yes
+	# A dead link under a `watch` stream is noticed by ssh too: 3 missed
+	# probes 10 s apart end the session (the helper's own read deadline is
+	# the first detector).
+	ServerAliveInterval 10
+	ServerAliveCountMax 3

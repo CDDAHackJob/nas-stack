@@ -4,3 +4,5 @@ J zfs  vault/users/user1              dataset
 J zfs  vault/users/user2              dataset
 # Always-on services this box depends on, e.g. its git host or VPN:
 B unit example-git.service            running
+# The nas-remote sshd's listener (ssh-remote.service, port 2223):
+L listen 0.0.0.0:2223                 listen

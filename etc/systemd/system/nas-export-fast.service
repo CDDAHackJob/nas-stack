@@ -1,0 +1,12 @@
+[Unit]
+Description=GUI export: panel image and fast sections (nas-export fast)
+# Read-only towards the stack: status commands, the panel image, the
+# handler's guard preview. Writes only /var/lib/nas-conky/export and its
+# own last-good file in export-cache. Never takes the maint run lock.
+After=zfs-import.target time-sync.target nas-conky.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/nas-export fast
+TimeoutStartSec=55
+Nice=5

@@ -1,0 +1,18 @@
+  pool: vault
+ state: ONLINE
+  scan: scrub repaired 0B in 00:01:25 with 0 errors on Sun Dec 13 00:25:27 2026
+config:
+
+	NAME                                   STATE     READ WRITE CKSUM
+	vault                                  ONLINE       0     0     0
+	  raidz2-0                             ONLINE       0     0     0
+	    ata-ST10000VE001-3BX101_S0000006   ONLINE       0     0     0
+	    ata-ST10000VE001-3BX101_S0000008   ONLINE       0     0     0
+	    ata-ST10000VE001-3BX101_S0000007   ONLINE       0     0     0
+	    ata-ST10000VX0004-1ZE101_S0000012  ONLINE       0     0     0
+	    ata-ST10000VN0004-1ZD101_S0000011  ONLINE       0     0     0
+	    ata-ST10000VN0004-1ZD101_S0000010  ONLINE       0     0     0
+	    ata-ST10000VN0004-1ZD101_S0000009  ONLINE       0     0     0
+	    ata-ST10000VN0004-1ZD101_S0000013  ONLINE       0     0     0
+
+errors: No known data errors

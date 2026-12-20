@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the GUI slow export every 30 minutes
+After=time-sync.target
+
+[Timer]
+OnBootSec=3min
+OnCalendar=*:00/30:15
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

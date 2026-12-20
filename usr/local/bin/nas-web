@@ -1,0 +1,233 @@
+#!/usr/bin/python3 -I
+"""nas-web -- the GUI on the box itself, served on 127.0.0.1 only.
+
+Runs as the system user nas-web inside nas-web.service's sandbox. Serves
+the static GUI bundle (/opt/nas-gui/www, no token), and with the
+X-Nas-Token header:
+
+    GET  /api/snapshot         {"export": ..., "last_action": ..., "panel": base64}
+    GET  /api/live             {"record": <live record>, "age": <seconds>}
+                               or 503 {"state": "no data"}
+    POST /api/press/<button>   queue a press: {"reply": "queued"|"busy"}
+
+/api/live reads poll.lua's /run/nas-live/live.json (one small tmpfs file,
+written every conky tick), passes it through the allowlist's `live`
+section (shared allowlist.py), and reports its age by this box's clock.
+
+Every request: Host must be exactly 127.0.0.1:<port> or localhost:<port>.
+POST: Origin must be present and equal to http://<that Host>. The token
+comes from the unit's credential (LoadCredential=secret:/etc/nas-web/secret)
+and never appears in a served page; the box client passes it once in the
+launch URL fragment. A press writes the button name to web-tmp/ and renames
+it into web/; `queued` is reported only after the rename. At most one
+pending press (web/ non-empty = busy). The handler (root) does the rest.
+"""
+
+import base64
+import hmac
+import importlib.util
+import json
+import os
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+TEST_ROOT = os.environ.get("NAS_WEB_TEST_ROOT", "")
+CONF = "/etc/nas-stack/gui.conf"
+WWW = "/opt/nas-gui/www"
+EXPORT = "/var/lib/nas-conky/export"
+LIVE = "/run/nas-live/live.json"
+ALLOWLIST = "/opt/nas-gui/export-allowlist"
+SPOOL = "/run/nas-spool/web"
+SPOOL_TMP = "/run/nas-spool/web-tmp"
+BUTTONS = ("scrub-queue", "short-queue", "scrub-now", "short-now", "backup-now")
+STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
+          "/index.html": ("index.html", "text/html; charset=utf-8"),
+          "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+          "/app.css": ("app.css", "text/css; charset=utf-8"),
+          "/iosevka-nas-regular.woff2": ("iosevka-nas-regular.woff2", "font/woff2"),
+          "/iosevka-nas-bold.woff2": ("iosevka-nas-bold.woff2", "font/woff2"),
+          "/OFL.txt": ("OFL.txt", "text/plain; charset=utf-8")}
+HEADERS = (("X-Frame-Options", "DENY"),
+           ("Content-Security-Policy",
+            "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'; "
+            "base-uri 'none'; form-action 'none'"),
+           ("X-Content-Type-Options", "nosniff"),
+           ("Referrer-Policy", "no-referrer"),
+           ("Cache-Control", "no-store"))
+
+
+def p(path):
+    return TEST_ROOT + path if TEST_ROOT else path
+
+
+def conf_value(name):
+    with open(p(CONF), encoding="utf-8") as f:
+        for line in f:
+            if line.startswith(name + "="):
+                return line.split("=", 1)[1].strip()
+    raise SystemExit("nas-web: %s has no %s=" % (CONF, name))
+
+
+def load_secret():
+    cred = os.environ.get("CREDENTIALS_DIRECTORY")
+    path = os.path.join(cred, "secret") if cred else os.environ.get("NAS_WEB_SECRET_FILE", "")
+    if not path:
+        raise SystemExit("nas-web: no credential (LoadCredential=secret:...)")
+    with open(path, encoding="ascii") as f:
+        s = f.read().strip()
+    if len(s) < 32:
+        raise SystemExit("nas-web: secret too short")
+    return s
+
+
+def read_export(name):
+    try:
+        with open(p(EXPORT) + "/" + name, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def snapshot():
+    def js(name):
+        raw = read_export(name)
+        try:
+            return json.loads(raw) if raw else None
+        except ValueError:
+            return None
+    png = read_export("panel.png")
+    return {"export": js("export.json"), "last_action": js("last-action.json"),
+            "panel": base64.b64encode(png).decode("ascii") if png else None}
+
+
+def load_module(name):
+    """A shared module from ../lib/nas-stack/, by explicit path from this
+    script's real path: `python3 -I` ignores the script's directory, and a
+    repo checkout must load the repo's copy, never the installed one."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    path = os.path.join(here, "..", "lib", "nas-stack", name + ".py")
+    spec = importlib.util.spec_from_file_location("nas_stack_" + name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.dont_write_bytecode = True      # no __pycache__ beside the module
+    spec.loader.exec_module(mod)
+    return mod
+
+
+ALLOW = load_module("allowlist")
+
+
+def live():
+    """(filtered record, age in seconds), or None when the file is missing,
+    unreadable or not a record."""
+    try:
+        with open(p(LIVE), "rb") as f:
+            rec = json.loads(f.read())
+        rules = ALLOW.load(p(ALLOWLIST), live=True)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(rec, dict) or not isinstance(rec.get("ts"), (int, float)):
+        return None
+    clean = ALLOW.filter_tree({"live": rec}, "", rules).get("live", {})
+    return clean, round(time.time() - rec["ts"], 1)
+
+
+def press(word):
+    dfd = os.open(p(SPOOL), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if os.listdir(dfd):
+            return "busy"
+    finally:
+        os.close(dfd)
+    name = "%d.%d" % (time.time_ns(), os.getpid())
+    tmp = p(SPOOL_TMP) + "/req." + name
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as f:
+        f.write(word)
+    os.rename(tmp, p(SPOOL) + "/" + name)
+    return "queued"
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "nas-web"
+    sys_version = ""
+    protocol_version = "HTTP/1.0"
+    timeout = 10                # one stuck client cannot hold the server
+
+    def log_message(self, fmt, *args):
+        pass                    # no request logging: nothing received is kept
+
+    def reply(self, code, body=b"", ctype="text/plain; charset=utf-8"):
+        self.send_response(code)
+        for k, v in HEADERS:
+            self.send_header(k, v)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def host_ok(self):
+        port = self.server.server_address[1]
+        return self.headers.get("Host") in ("127.0.0.1:%d" % port, "localhost:%d" % port)
+
+    def token_ok(self):
+        t = self.headers.get("X-Nas-Token", "")
+        return hmac.compare_digest(t.encode(), self.server.secret.encode())
+
+    def do_GET(self):
+        if not self.host_ok():
+            return self.reply(403, b"bad host\n")
+        path = self.path.split("?", 1)[0]
+        if path in STATIC:
+            name, ctype = STATIC[path]
+            try:
+                with open(p(WWW) + "/" + name, "rb") as f:
+                    return self.reply(200, f.read(), ctype)
+            except OSError:
+                return self.reply(404, b"not found\n")
+        if path == "/api/live":
+            if not self.token_ok():
+                return self.reply(403, b"bad token\n")
+            r = live()
+            if r is None:
+                return self.reply(503, b'{"state":"no data"}', "application/json")
+            return self.reply(200, json.dumps({"record": r[0], "age": r[1]}).encode(),
+                              "application/json")
+        if path == "/api/snapshot":
+            if not self.token_ok():
+                return self.reply(403, b"bad token\n")
+            return self.reply(200, json.dumps(snapshot()).encode(), "application/json")
+        return self.reply(404, b"not found\n")
+
+    def do_POST(self):
+        if not self.host_ok():
+            return self.reply(403, b"bad host\n")
+        if self.headers.get("Origin") != "http://" + self.headers.get("Host", ""):
+            return self.reply(403, b"bad origin\n")
+        if not self.token_ok():
+            return self.reply(403, b"bad token\n")
+        path = self.path.split("?", 1)[0]
+        if not path.startswith("/api/press/") or path[len("/api/press/"):] not in BUTTONS:
+            return self.reply(404, b"not found\n")
+        try:
+            r = press(path[len("/api/press/"):])
+        except OSError:
+            return self.reply(500, b'{"reply":"error"}', "application/json")
+        return self.reply(200, json.dumps({"reply": r}).encode(), "application/json")
+
+    def do_HEAD(self):
+        return self.reply(405)
+
+    do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_HEAD
+
+
+def main():
+    port = int(os.environ.get("NAS_WEB_PORT") or conf_value("NAS_WEB_PORT"))
+    srv = HTTPServer(("127.0.0.1", port), Handler)
+    srv.secret = load_secret()
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

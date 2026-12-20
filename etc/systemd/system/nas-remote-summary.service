@@ -1,0 +1,7 @@
+[Unit]
+Description=GUI refusal counts to the audit log (at most one line each per minute)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/nas-remote-summary
+TimeoutStartSec=30

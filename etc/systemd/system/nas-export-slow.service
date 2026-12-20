@@ -1,0 +1,13 @@
+[Unit]
+Description=GUI export: slow sections (nas-export slow)
+# Drives (smartctl -n standby per drive), snapshots, pool layout, and
+# nas-doctor (inert by contract; it sees this unit as activating, which
+# its `triggered` row accepts). Writes only export-cache/.
+After=zfs-import.target time-sync.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/nas-export slow
+TimeoutStartSec=20min
+Nice=10
+IOSchedulingClass=idle

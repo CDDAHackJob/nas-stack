@@ -1,0 +1,53 @@
+smartctl 7.4 2023-08-01 r5530 [x86_64-linux-6.12.118+deb12-amd64] (local build)
+Copyright (C) 2002-23, Bruce Allen, Christian Franke, www.smartmontools.org
+
+=== START OF READ SMART DATA SECTION ===
+SMART Attributes Data Structure revision number: 10
+Vendor Specific SMART Attributes with Thresholds:
+ID# ATTRIBUTE_NAME          FLAG     VALUE WORST THRESH TYPE      UPDATED  WHEN_FAILED RAW_VALUE
+  1 Raw_Read_Error_Rate     0x000f   079   064   044    Pre-fail  Always       -       85952840
+  3 Spin_Up_Time            0x0003   089   088   000    Pre-fail  Always       -       0
+  4 Start_Stop_Count        0x0032   100   100   020    Old_age   Always       -       97
+  5 Reallocated_Sector_Ct   0x0033   100   100   010    Pre-fail  Always       -       0
+  7 Seek_Error_Rate         0x000f   087   060   045    Pre-fail  Always       -       528207970
+  9 Power_On_Hours          0x0032   080   080   000    Old_age   Always       -       17531
+ 10 Spin_Retry_Count        0x0013   100   100   097    Pre-fail  Always       -       0
+ 12 Power_Cycle_Count       0x0032   100   100   020    Old_age   Always       -       68
+ 18 Unknown_Attribute       0x000b   100   100   050    Pre-fail  Always       -       0
+187 Reported_Uncorrect      0x0032   100   100   000    Old_age   Always       -       0
+188 Command_Timeout         0x0032   100   095   000    Old_age   Always       -       111670853658
+190 Airflow_Temperature_Cel 0x0022   064   045   000    Old_age   Always       -       36 (Min/Max 18/39)
+192 Power-Off_Retract_Count 0x0032   100   100   000    Old_age   Always       -       33
+193 Load_Cycle_Count        0x0032   076   076   000    Old_age   Always       -       48321
+194 Temperature_Celsius     0x0022   036   055   000    Old_age   Always       -       36 (0 17 0 0 0)
+197 Current_Pending_Sector  0x0012   100   100   000    Old_age   Always       -       0
+198 Offline_Uncorrectable   0x0010   100   100   000    Old_age   Offline      -       0
+199 UDMA_CRC_Error_Count    0x003e   200   200   000    Old_age   Always       -       0
+240 Head_Flying_Hours       0x0000   100   253   000    Old_age   Offline      -       9813 (181 6 0)
+241 Total_LBAs_Written      0x0000   100   253   000    Old_age   Offline      -       126631522538
+242 Total_LBAs_Read         0x0000   100   253   000    Old_age   Offline      -       346804951074
+
+SMART Self-test log structure revision number 1
+Num  Test_Description    Status                  Remaining  LifeTime(hours)  LBA_of_first_error
+# 1  Short offline       Completed without error       00%     17411         -
+# 2  Short offline       Completed without error       00%     17243         -
+# 3  Short offline       Completed without error       00%     17075         -
+# 4  Short offline       Completed without error       00%     16907         -
+# 5  Short offline       Completed without error       00%     16739         -
+# 6  Short offline       Completed without error       00%     16452         -
+# 7  Short offline       Completed without error       00%     16283         -
+# 8  Extended offline    Completed without error       00%     16128         -
+# 9  Short offline       Completed without error       00%     15947         -
+#10  Short offline       Completed without error       00%     15779         -
+#11  Short offline       Completed without error       00%     15611         -
+#12  Short offline       Completed without error       00%     15443         -
+#13  Short offline       Completed without error       00%     15275         -
+#14  Short offline       Completed without error       00%     15107         -
+#15  Short offline       Completed without error       00%     14939         -
+#16  Short offline       Completed without error       00%     14771         -
+#17  Short offline       Completed without error       00%     14603         -
+#18  Short offline       Completed without error       00%     14435         -
+#19  Extended offline    Completed without error       00%     14348         -
+#20  Short offline       Completed without error       00%     14267         -
+#21  Short offline       Completed without error       00%     14189         -
+

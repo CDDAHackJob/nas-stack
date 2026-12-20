@@ -1,3 +1,16 @@
 # NAME=value lines filled into the repo's *.in templates by tools/install.
 # Every @NAME@ a template uses must have a line here.
 LAN_ADDR=192.0.2.2
+# The box's tunnel address, the LAN and tunnel subnets (2223 is allowed
+# from these two only), the tunnel interface, and nas-web's local port.
+WG_ADDR=198.51.100.2
+LAN_NET=192.0.2.0/24
+WG_NET=198.51.100.0/24
+WG_IF=wg0
+NAS_WEB_PORT=8431
+# The UPS the Power tab reads (upsc name) and the shutdown gate's files.
+UPS_NAME=ups1
+UPS_MODE_FILE=/etc/nut/shutdown-mode
+UPS_CAP_FILE=/etc/nut/onbatt-cap
+# fail2ban jails whose banned counts the Network tab shows.
+F2B_JAILS=samba sshd
