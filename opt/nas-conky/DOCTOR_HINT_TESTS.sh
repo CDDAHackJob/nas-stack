@@ -62,6 +62,10 @@ copy_with() {
 base() {  # fresh scratch copy, heartbeats redirected into $R/hb
   cp "$SCRIPT" "$R/doctor"
   copy_with /var/lib/nas-conky/heartbeats/ "$R/hb/" 3
+  # The clock row's synced-this-boot file: a scratch path, absent unless a
+  # case creates it (the live one exists on a synced box).
+  copy_with /run/systemd/timesync/synchronized "$R/timesync" 1
+  rm -f "$R/timesync"
   now=$(date +%s)
   for f in zpool smart maint; do echo "$now" > "$R/hb/$f"; done
   rm -f "$JOURNAL_ARGS"
@@ -83,6 +87,13 @@ check D1b 1 "$(line ' clock ' | grep -c '^  FAIL .*NOT NTP-synchronized')" "unsy
 check D1c 1 "$(cat "$R/rc")" "and the run exits 1"
 CLOCK_ANSWER='' run
 check D1d 1 "$(line ' clock ' | grep -c '^  UNKNOWN .*timedatectl unreadable')" "unreadable clock is UNKNOWN"
+touch -d '2026-12-21 12:11' "$R/timesync"
+CLOCK_ANSWER=no run
+check D1e 1 "$(line ' clock ' | grep -c '^  OK .*synchronized this boot; no NTP contact since 2026-12-21 12:11')" \
+  "NTP lost after a sync this boot is OK, with the last contact"
+CLOCK_ANSWER='' run
+check D1f 1 "$(line ' clock ' | grep -c '^  OK .*synchronized this boot')" "and so with timedatectl unreadable"
+rm -f "$R/timesync"
 CLOCK_ANSWER=yes
 
 # ---------- D2: all fresh -> no hints, rc 0 for this group ----------
@@ -142,6 +153,83 @@ check D8b 1 "$(line 'backup-last' | grep -c '^  OK .*present, non-empty')" "back
 check D8c 0 "$(has 'EMPTY -- nothing asserted absent')" "control group is not empty"
 touch "$R/clear-events"; copy_with /usr/local/bin/clear-events "$R/clear-events" 1; run
 check D8d 1 "$(line "$R/clear-events" | grep -c 'PRESENT -- manifest stale')" "a planted clear-events is caught"
+
+# ---------- D9: GUI export-on-demand rows ----------
+# A systemctl shim adds nas-export-wake.path to the unit list (before it is
+# installed); the surprise pass must not call it undeclared, and the demand
+# dirs must have rows.
+cat > "$R/bin/systemctl" <<'EOF'
+#!/bin/sh
+case "$1" in
+list-units) /usr/bin/systemctl "$@"; echo "nas-export-wake.path loaded active waiting x" ;;
+*) exec /usr/bin/systemctl "$@" ;;
+esac
+EOF
+chmod +x "$R/bin/systemctl"
+base; run
+check D9 0 "$(grep -cE 'nas-export-wake\.path +live unit not declared' "$R/out")" \
+  "wake path unit declared (surprise pass)"
+check D9b 1 "$(grep 'nas-export-wake\.path' "$R/out" | grep -vc 'not declared')" \
+  "and checked as its own unit row"
+for d in /run/nas-demand /run/nas-demand/web /run/nas-demand/remote; do
+  check D9c 1 "$(grep -cE -- " $d( |$)" "$R/out")" "row for $d"
+done
+check D9d 1 "$(line '/var/lib/nas-conky/export/export.json' | grep -c 'max 1020s')" \
+  "export.json bound is FLOOR plus two timer periods (1020 s)"
+rm -f "$R/bin/systemctl"
+
+# ---------- D10: panel USB transfer errors from the kernel log ----------
+# kjournal prints $R/klog (verbatim kernel-log shapes, -o short-unix) and
+# exits $KJ_RC. The doctor reaches it through NAS_DOCTOR_JOURNAL.
+cat > "$R/bin/kjournal" <<EOF
+#!/bin/sh
+cat "$R/klog" 2>/dev/null
+exit \${KJ_RC:-0}
+EOF
+chmod +x "$R/bin/kjournal"
+now=$(date +%s)
+klog() {  # klog <age-s> <message>...: one kernel line per message
+  _a=$1; shift
+  for _m in "$@"; do printf '%s.123456 nasbox kernel: %s\n' "$((now - _a))" "$_m"; done
+}
+FAILED='usb 1-9: Failed to update display -110'
+# Driver 1.0 forms (DRM_DEV_ERROR) and driver 1.1 forms (dev_err_ratelimited,
+# copied from a 1.1 test-build journal, 2026-12-22).
+BULK='[drm:beada_send_tag [beadaDRM]] *ERROR* usb_bulk_msg() error -110'
+SHORT='[drm:beada_fb_mark_dirty [beadaDRM]] *ERROR* short pixel transfer 100/768000 bytes'
+BULK11='usb 1-9: usb_bulk_msg() error -110'
+SHORT11='usb 1-9: short pixel transfer 767999/768000 bytes'
+base
+klog 4000 'usb 1-9: new high-speed USB device number 3' > "$R/klog"
+klog 60 "$BULK" "$SHORT" >> "$R/klog"
+NAS_DOCTOR_JOURNAL=kjournal run
+check D10 1 "$(line 'panel USB transfers' | grep -c '^  FAIL .*2 transfer errors in the last 15 min (last at ')" \
+  "errors 60 s old: FAIL with the count and time"
+check D10g 1 "$(line 'panel USB transfers' | grep -c 'a panel replug can log some; count can be low')" \
+  "FAIL detail names the replug cause and the low count"
+klog 1000 "$BULK" > "$R/klog"
+NAS_DOCTOR_JOURNAL=kjournal run
+check D10b 1 "$(line 'panel USB transfers' | grep -c '^  OK .*none in the last 15 min (1 this boot, last at ')" \
+  "error 1000 s old: OK with the boot count and time"
+klog 60 'usb 1-9: new high-speed USB device number 3' > "$R/klog"
+NAS_DOCTOR_JOURNAL=kjournal run
+check D10c 1 "$(line 'panel USB transfers' | grep -c '^  OK .*no transfer errors this boot')" \
+  "no error lines: OK, none this boot"
+NAS_DOCTOR_JOURNAL=no-such-journal-cmd run
+check D10d 1 "$(line 'panel USB transfers' | grep -c '^  UNKNOWN .*no-such-journal-cmd not on PATH')" \
+  "journal command missing: UNKNOWN (ERR)"
+klog 60 "$FAILED" > "$R/klog"
+NAS_DOCTOR_JOURNAL=kjournal run
+check D10e 1 "$(line 'panel USB transfers' | grep -c '^  FAIL .*1 transfer errors')" \
+  "'usb <port>: Failed to update display' alone is caught (no beada in the line)"
+KJ_RC=124 NAS_DOCTOR_JOURNAL=kjournal run
+check D10f 1 "$(line 'panel USB transfers' | grep -c '^  UNKNOWN .*kernel log unreadable (kjournal exit 124)')" \
+  "journal read timed out or failed: UNKNOWN, never OK"
+klog 60 "$BULK11" "$SHORT11" 'usb 1-9: Failed to update display -5' > "$R/klog"
+NAS_DOCTOR_JOURNAL=kjournal run
+check D10h 1 "$(line 'panel USB transfers' | grep -c '^  FAIL .*3 transfer errors in the last 15 min')" \
+  "driver 1.1 line forms (no [drm:...] prefix) are all caught"
+rm -f "$R/klog"
 
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -2,7 +2,10 @@
 """
 nas-fbcopy -- copy a headless Xvfb framebuffer to the USB status panel.
 
-    conky -> Xvfb :1 (800x480, in memory) -> nas-fbcopy -> /dev/fb1 -> beadaDRM -> panel
+    conky -> Xvfb :1 (800x480, in memory) -> nas-fbcopy -> panel fbdev -> beadaDRM -> panel
+
+The panel fbdev is found by name (beadadrmfb), never by a fixed /dev/fbN: the
+index is a cold-boot race.
 
 Why this exists instead of running a real X server on the panel:
 
@@ -10,11 +13,11 @@ A real X server that owns card1 becomes a DRM master and does modesets. On this
 box it lives on a non-active VT, and it periodically clears its framebuffer to
 black and re-runs a modeset -- which reaches the panel as black frames and looks
 like flicker. Xvfb renders purely into memory: no VT, no DRM master, no modeset.
-The fbdev client (/dev/fb1) is then the ONLY DRM client on card1, so nothing can
+The panel's fbdev client is then the ONLY DRM client on card1, so nothing can
 fight it for the CRTC.
 
 Xvfb's -fbdir file is in XWD format: a 100+ byte header plus a colormap, then the
-raw pixels. Both Xvfb (24-depth) and /dev/fb1 (XRGB8888) are 32bpp little-endian
+raw pixels. Both Xvfb (24-depth) and the panel fbdev (XRGB8888) are 32bpp little-endian
 with identical channel masks, so the pixel copy is a straight memcpy -- the driver
 does the XRGB8888 -> RGB565 conversion itself.
 
@@ -30,6 +33,9 @@ import time
 
 XVFB_FB = os.environ.get("NAS_XVFB_FB", "/dev/shm/Xvfb_screen0")
 POLL_INTERVAL = float(os.environ.get("NAS_POLL", "0.25"))
+# Back-off after a failed write: BACKOFF_START, doubling, capped at BACKOFF_MAX.
+BACKOFF_START = 0.5
+BACKOFF_MAX = 30.0
 
 # The panel driver's fbdev name, as reported in /sys/class/graphics/fbN/name.
 PANEL_FB_NAME = "beadadrmfb"
@@ -180,15 +186,14 @@ def main():
     print(f"nas-fbcopy: -> {FBDEV}, poll={POLL_INTERVAL}s", flush=True)
 
     last = None
+    fails = 0      # consecutive failed writes (a failure spell)
     while True:
-        # Source-side self-heal (BUG-026). The panel/write side always had
-        # reconnect handling; the Xvfb/source side had NONE -- geometry and
-        # the mmap were derived once at startup, so an Xvfb restart either
-        # froze the panel on the last frame forever (new inode, old mmap
-        # pointing at an orphaned file) or killed the process with an
-        # uncatchable SIGBUS (truncation-in-place, page touch past EOF).
+        # Source-side self-heal (BUG-026). Geometry and the mmap come from
+        # the Xvfb file as it was when opened, so an Xvfb restart (new inode)
+        # or a truncation in place (size change) would freeze the panel on
+        # an orphaned mmap or raise an uncatchable SIGBUS on a page past EOF.
         # A stat per cycle (4/s, trivial) catches both shapes BEFORE any
-        # page is touched.
+        # page is touched, and the source is reopened.
         try:
             st = os.stat(XVFB_FB)
         except OSError:
@@ -207,28 +212,38 @@ def main():
                 dst.seek(0)
                 written = dst.write(frame)
                 # Short-write check (BUG-027): raw unbuffered write() may
-                # return fewer bytes than given WITHOUT raising -- the old
-                # code discarded the return value and set last anyway, so a
-                # torn frame persisted until content next changed. Treat a
-                # short write exactly like a write error.
+                # return fewer bytes than given WITHOUT raising, which would
+                # leave a torn frame until the content next changed. A short
+                # write is treated exactly like a write error.
                 if written != len(frame):
                     raise OSError(f"short write: {written}/{len(frame)} bytes")
                 last = frame
-            except OSError:
-                # Panel unplugged (write raises ENODEV). Stay alive and wait for
-                # it to come back instead of crashing -- dying here and relying
-                # on systemd Restart= risks tripping StartLimitBurst if the
-                # connector bounces (several disconnect/reconnects while being
-                # physically reseated), which would leave the unit permanently
-                # failed until a manual restart.
-                print(f"nas-fbcopy: {FBDEV} gone (panel unplugged?), "
-                      "waiting for reconnect", flush=True)
+                if fails:
+                    print(f"nas-fbcopy: recovered after {fails} failed writes",
+                          flush=True)
+                    fails = 0
+            except OSError as e:
+                # Panel unplugged (write raises ENODEV) or a short write. Stay
+                # alive and wait for it instead of crashing: dying here and
+                # relying on systemd Restart= could trip StartLimitBurst while
+                # a connector bounces during a reseat, leaving the unit failed
+                # until a manual restart. A failure that repeats with the panel
+                # still present (a persistent short write) backs off, 0.5 s
+                # doubling to 30 s, and logs once per spell, so it never spins.
+                fails += 1
+                if fails == 1:
+                    print(f"nas-fbcopy: {FBDEV} write failed ({e}); panel "
+                          "unplugged? waiting for reconnect", flush=True)
                 try:
                     dst.close()
                 except OSError:
                     pass
                 FBDEV, dst = wait_and_open_panel()
-                print(f"nas-fbcopy: reconnected -> {FBDEV}", flush=True)
+                if fails == 1:
+                    print(f"nas-fbcopy: reconnected -> {FBDEV}", flush=True)
+                # Exponent capped: 2 ** n grows without bound, and a float
+                # conversion of a huge int raises OverflowError.
+                time.sleep(min(BACKOFF_START * 2 ** min(fails - 1, 10), BACKOFF_MAX))
                 last = None
                 continue
         time.sleep(POLL_INTERVAL)

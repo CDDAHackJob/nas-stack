@@ -21,8 +21,9 @@
 #   4) append `ts \t sev \t source \t message` as ONE line via `>>`.
 #   5) heartbeat every successful cycle (temp+rename), withheld on failure.
 #   6) active level published the same cycle as the heartbeat.
-#   7) run as root; runtime NTPSynchronized gate (After=time-sync.target is
-#      inert on this box -- see the clock-gate block below); logrotate
+#   7) run as root; runtime clock gate, synced once since boot
+#      (After=time-sync.target is inert on this box -- see the clock-gate
+#      block below); logrotate
 #      stanza (separate file).
 #
 # Severity rubric (this feeder's slice):
@@ -41,6 +42,7 @@ set -u
 
 POOL="${NAS_ZPOOL_NAME:-vault}"
 STATE_DIR="${NAS_STATE_DIR:-/var/lib/nas-conky}"
+TIMESYNC_FILE="${NAS_TIMESYNC_FILE:-/run/systemd/timesync/synchronized}"
 HB_FILE="$STATE_DIR/heartbeats/zpool"
 ACTIVE_FILE="$STATE_DIR/active/zpool"
 LOG_FILE="$STATE_DIR/health-events.log"
@@ -90,7 +92,14 @@ append_health_line() {
 # otherwise stamp a wrong epoch into health-events.log and the heartbeat.
 # Declining withholds the beat -- the panel greying briefly at boot until
 # sync is the designed "data can't be trusted yet" response, not a fault.
-if [ "$(timeout 10 timedatectl show -p NTPSynchronized --value 2>/dev/null)" != "yes" ]; then
+# Trusted = synchronized at least once since boot (TIMESYNC_FILE, which
+# timesyncd creates on its first sync), else NTPSynchronized now. An NTP
+# outage after that first sync leaves a free-running clock good to
+# seconds, and must not grey the panel and blind the fans (seen
+# 2026-12-21); the file test also keeps timedatectl, which bus-activates
+# timedated, off the every-minute path.
+if [ ! -e "$TIMESYNC_FILE" ] \
+	&& [ "$(timeout 10 timedatectl show -p NTPSynchronized --value 2>/dev/null)" != "yes" ]; then
 	echo "nas-feed-zpool: declined, clock not NTP-synchronized" >&2
 	exit 0
 fi

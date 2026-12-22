@@ -118,7 +118,7 @@ bash opt/nas-conky/SCRUB_TESTS.sh
 <tr><td><code>opt/nas-conky/</code></td><td>the panel (<code>poll.lua</code>, <code>nas-panel.conf</code>) and the maintenance and panel test suites</td></tr>
 <tr><td><code>opt/nas-gui/</code></td><td>the GUI bundle and its test suites</td></tr>
 <tr><td><code>opt/backupservice/</code></td><td>backup test suites</td></tr>
-<tr><td><code>usr/src/beadadrm-1.0/</code></td><td>the panel's DRM driver (DKMS)</td></tr>
+<tr><td><code>usr/src/beadadrm-1.1/</code></td><td>the panel's DRM driver (DKMS)</td></tr>
 <tr><td><code>device/</code></td><td>the helper a laptop or phone runs to show the GUI</td></tr>
 <tr><td><code>site.example/</code></td><td>the shape of the untracked site directory</td></tr>
 <tr><td><code>tools/</code></td><td><code>install</code>, <code>scrub</code> and <code>mkfont</code></td></tr>
@@ -172,7 +172,7 @@ tools/install
 
 <h2>License</h2>
 <p>
-  GPL-2.0-or-later (<code>LICENSE</code>), except <code>usr/src/beadadrm-1.0/</code>,
+  GPL-2.0-or-later (<code>LICENSE</code>), except <code>usr/src/beadadrm-1.1/</code>,
   which keeps the licensing of its upstream: see that directory's
   <code>README.provenance</code>.
 </p>

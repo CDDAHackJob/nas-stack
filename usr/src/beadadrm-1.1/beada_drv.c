@@ -5,7 +5,9 @@
  * Modified by HackJob, 2026-07-14, from JT365/beada branch ub-6.11.0
  * (commit 9e4d98f1e88c): probe sets up synchronous buffers in place of
  * the asynchronous transmitter, logs allocation failure against the USB
- * interface, and gains the fbdev module parameter. See README.provenance.
+ * interface, and gains the fbdev module parameter.
+ * Modified by HackJob, 2026-12-22 (1.1): MODULE_VERSION("1.1").
+ * See README.provenance.
  */
 
 #include <linux/module.h>
@@ -354,3 +356,4 @@ static struct usb_driver beada_usb_driver = {
 module_usb_driver(beada_usb_driver);
 MODULE_AUTHOR("Hans de Goede <hdegoede@redhat.com>");
 MODULE_LICENSE("GPL");
+MODULE_VERSION("1.1");

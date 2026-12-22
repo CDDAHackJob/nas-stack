@@ -130,7 +130,7 @@ chmod +x "$R/bin/"*
 
 export PATH="$R/bin:$PATH" FR=$R FLIB=$LIB \
   NAS_SMARTCTL=$R/bin/smartctl NAS_ZPOOL=$R/bin/zpool NAS_SYSTEMD_NOTIFY=$R/bin/notify \
-  NAS_TIMEDATECTL=$R/bin/timedatectl NAS_MAINT_STATE_DIR=$R/maint NAS_STATE_DIR=$R/conky \
+  NAS_TIMEDATECTL=$R/bin/timedatectl NAS_TIMESYNC_FILE=$R/no-timesync-file NAS_MAINT_STATE_DIR=$R/maint NAS_STATE_DIR=$R/conky \
   NAS_RUN_DIR=$R/run NAS_POLL_INTERVAL=0 NAS_SYSTEMCTL=$R/bin/notify
 for v in NAS_SMARTCTL NAS_ZPOOL NAS_SYSTEMD_NOTIFY NAS_TIMEDATECTL NAS_MAINT_STATE_DIR \
          NAS_STATE_DIR NAS_RUN_DIR NAS_SYSTEMCTL; do

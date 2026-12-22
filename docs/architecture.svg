@@ -150,9 +150,9 @@
   </g>
   <g fill="#1d2733">
     <text x="35" y="664" font-weight="bold">nas-export</text>
-    <text x="35" y="684" font-size="12" fill="#555">every 60 s / 30 min,</text>
-    <text x="35" y="700" font-size="12" fill="#555">allowlisted snapshot</text>
-    <text x="35" y="716" font-size="12" fill="#555">of status for the GUI</text>
+    <text x="35" y="684" font-size="12" fill="#555">60 s while a GUI is open,</text>
+    <text x="35" y="700" font-size="12" fill="#555">else 15 min: allowlisted</text>
+    <text x="35" y="716" font-size="12" fill="#555">status snapshot for it</text>
     <text x="285" y="664" font-weight="bold">nas-web</text>
     <text x="285" y="684" font-size="12" fill="#555">127.0.0.1, sandboxed</text>
     <text x="515" y="664" font-weight="bold">nas-gui</text>

@@ -1,6 +1,11 @@
 /**
  * statusLinkProtocol.c
  *
+ * Modified by HackJob, 2026-12-22, from JT365/beada branch ub-6.11.0
+ * (commit 9e4d98f1e88c): the helpers nothing calls (fillSLReset,
+ * fillSLResetPL, fillSLResetAN) are removed, and the GBK-encoded comments
+ * are replaced by English. See README.provenance.
+ *
  * Status-Link Protocol Implement
  *  - Weidong Zhou
  *
@@ -38,8 +43,8 @@
 
 static const char protocol_str[] = "STATUS-LINK";
 
-#pragma pack(push) //�������״̬
-#pragma pack(1)   // 1 bytes����
+#pragma pack(push) // save the current packing
+#pragma pack(1)   // 1-byte packing
 
 typedef struct _STATUSLINK_TAG {
 	unsigned char protocol_name[11];
@@ -66,7 +71,7 @@ typedef struct _STATUSLINK_TEMP_PACK {
 	unsigned char value[256];
 }  STATUSLINK_TEMP_PACK;
 
-#pragma pack(pop)//�ָ�����״̬
+#pragma pack(pop) // restore the saved packing
 
 
 
@@ -84,85 +89,27 @@ static unsigned short checksum16(unsigned short *buf, int nword)
 
 static inline int packageDummySL(unsigned char * data,
                               unsigned char value)
-{     	
+{
     STATUSLINK_TAG * pTemp = (STATUSLINK_TAG *)data;
-	
+
     pTemp->type = value;
     pTemp->version = SL_VERSION;
     memcpy(&pTemp->protocol_name, protocol_str, strlen(protocol_str));
-    
+
     // add checksum
     pTemp->checksum16 = checksum16((unsigned short *)data, (sizeof(STATUSLINK_TAG) - 2) / 2);
     return 0;
 }
 
-// - packageResetAN -
-//   len 
-//       in -  length of buffer
-//       out - length of SL payload
-//
-int fillSLResetAN(unsigned char * data,
-	unsigned int * len)
-{
-	// check length of data       	
-	if (*len < sizeof(STATUSLINK_TAG))
-		return -1;
-
-	STATUSLINK_TAG * pTemp = (STATUSLINK_TAG *)data;
-	pTemp->length = sizeof(STATUSLINK_TAG);
-
-	*len = sizeof(STATUSLINK_TAG);
-	return (packageDummySL(data, TYPE_ANIMATION_RESET));
-
-}
-
-// - packageResetPLSL -
-//   len 
-//       in -  length of buffer
-//       out - length of SL payload
-//
-int fillSLResetPL(unsigned char * data,
-	unsigned int * len)
-{
-	// check length of data       	
-	if (*len < sizeof(STATUSLINK_TAG))
-		return -1;
-
-	STATUSLINK_TAG * pTemp = (STATUSLINK_TAG *)data;
-	pTemp->length = sizeof(STATUSLINK_TAG);
-
-	*len = sizeof(STATUSLINK_TAG);
-	return (packageDummySL(data, TYPE_PL_RESET));
-}
-
-// - packageResetSL -
-//   len 
-//       in -  length of buffer
-//       out - length of SL payload
-//
-int fillSLReset(unsigned char * data,
-	unsigned int * len)
-{
-	// check length of data       	
-	if (*len < sizeof(STATUSLINK_TAG))
-		return -1;
-
-	STATUSLINK_TAG * pTemp = (STATUSLINK_TAG *)data;
-	pTemp->length = sizeof(STATUSLINK_TAG);
-
-	*len = sizeof(STATUSLINK_TAG);
-	return (packageDummySL(data, TYPE_PANELLINK_RESET));
-}
-
 // - packageGetInfoSL -
-//   len 
+//   len
 //       in -  length of buffer
 //       out - length of SL payload
 //
 int fillSLGetInfo(unsigned char * data,
 	unsigned int * len)
 {
-	// check length of data       	
+	// check length of data
 	if (*len < sizeof(STATUSLINK_TAG))
 		return -1;
 
@@ -174,7 +121,7 @@ int fillSLGetInfo(unsigned char * data,
 }
 
 // - depackGetInfoSL -
-//   len 
+//   len
 //       in -  length of buffer
 //       out - length of SL payload
 //   value
@@ -184,7 +131,7 @@ int retrivSLGetInfo(unsigned char * data,
 	unsigned int len,
 	STATUSLINK_INFO * value)
 {
-	// check length of data       	
+	// check length of data
 	if (len < sizeof(STATUSLINK_INFO_PACK))
 		return -1;
 
@@ -194,7 +141,7 @@ int retrivSLGetInfo(unsigned char * data,
 }
 
 // - packageSetBLSL -
-//   len 
+//   len
 //       in -  length of buffer
 //       out - length of SL payload
 //   value
@@ -204,13 +151,13 @@ int fillSLSetBL(unsigned char * data,
                    unsigned int * len,
                    unsigned char value)
 {
-    // check length of data       	
+    // check length of data
     if (*len < sizeof(STATUSLINK_BL_PACK))
     	return -1;
-    	
-    STATUSLINK_BL_PACK * pTemp = (STATUSLINK_BL_PACK *)data;	
+
+    STATUSLINK_BL_PACK * pTemp = (STATUSLINK_BL_PACK *)data;
     pTemp->header.length = sizeof(STATUSLINK_BL_PACK);
-    pTemp->value = value;    
+    pTemp->value = value;
 
     *len = sizeof(STATUSLINK_BL_PACK);
     return (packageDummySL(data, TYPE_SET_BACKLIGHT));

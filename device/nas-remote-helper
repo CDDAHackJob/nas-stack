@@ -139,9 +139,10 @@ def ssh(word):
 
 
 def parse_all(data):
-    """get-all stream: "<name> <length>\\n" then that many bytes, three times."""
+    """get-all stream: "<name> <length>\\n" then that many bytes, for the
+    three export files and then (a gate that has it) a `clock` frame."""
     out, i = {}, 0
-    for _ in range(3):
+    while i < len(data):
         nl = data.index(b"\n", i)
         name, length = data[i:nl].decode("ascii").split(" ")
         n = int(length)
@@ -149,22 +150,30 @@ def parse_all(data):
         if len(out[name]) != n:
             raise ValueError("short read")
         i = nl + 1 + n
+    if not all(name in out for name in EXPORT_FILES):
+        raise ValueError("missing frame")
     return out
 
 
-def snap_from(parts):
+def snap_from(parts, served_at=None):
+    """The /api/snapshot body. served_at is the box's epoch now, from its
+    last clock frame; left out when no clock frame came."""
     def js(b):
         return json.loads(b) if b else None
-    return {"export": js(parts.get("export.json")), "last_action": js(parts.get("last-action.json")),
+    snap = {"export": js(parts.get("export.json")),
+            "last_action": js(parts.get("last-action.json")),
             "panel": base64.b64encode(parts["panel.png"]).decode("ascii")
             if parts.get("panel.png") else None}
+    if served_at is not None:
+        snap["served_at"] = round(served_at, 3)
+    return snap
 
 
 def snapshot():
-    parts = STREAM.files()
-    if parts is not None:
+    got = STREAM.files()
+    if got is not None:
         try:
-            return snap_from(parts)
+            return snap_from(*got)
         except (ValueError, UnicodeDecodeError):
             pass
     with SSH_LOCK:
@@ -172,7 +181,9 @@ def snapshot():
     if rc != 0:
         return None
     try:
-        return snap_from(parse_all(data))
+        parts = parse_all(data)
+        served_at = float(parts["clock"]) if "clock" in parts else None
+        return snap_from(parts, served_at)
     except (ValueError, KeyError, UnicodeDecodeError):
         return None
 
@@ -206,6 +217,7 @@ class Stream:
         self.live_epoch = None      # box epoch of the clock frame before it
         self.live_recv = None       # monotonic receive time
         self.clock = None
+        self.clock_recv = None      # monotonic receive time of self.clock
 
     def touch(self):
         """Called by /api/live: start the reader if idle and past backoff."""
@@ -219,9 +231,14 @@ class Stream:
         threading.Thread(target=self.run, daemon=True).start()
 
     def files(self):
+        """(the export files, the box's epoch now or None) while the
+        stream holds all three files, else None."""
         with self.lock:
             if self.running and all(n in self.parts for n in EXPORT_FILES):
-                return dict(self.parts)
+                served_at = None
+                if self.clock is not None:
+                    served_at = self.clock + (time.monotonic() - self.clock_recv)
+                return dict(self.parts), served_at
         return None
 
     def live(self):
@@ -323,6 +340,7 @@ class Stream:
             if name == "clock":
                 try:
                     self.clock = float(data)
+                    self.clock_recv = recv
                 except ValueError:
                     self.clock = None
             elif name == "live.json":

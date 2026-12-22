@@ -5,13 +5,15 @@ ORIGIN
 ------
 Upstream project : https://github.com/JT365/beada   (branch: ub-6.11.0,
                    commit 9e4d98f1e88cd345a80d5d3ca0625c9e850ae36b)
-Files changed    : beada_drv.c, beada_device.c, beada_device.h (each
-                   carries a dated change notice); every other source
-                   file is upstream's, unchanged. dkms.conf and this
+Files changed    : every source file: beada_drv.c, beada_device.c,
+                   beada_device.h, panelLinkProtocol.c/.h,
+                   statusLinkProtocol.c/.h and Makefile, each carrying
+                   a dated change notice at its top. dkms.conf and this
                    file are local additions.
 Change dates     : 2026-07-14 synchronous-transfer rewrite (items 1-5
                    below) and the fbdev module parameter; 2026-08-08
-                   short pixel transfers re-tag and resend the frame.
+                   short pixel transfers re-tag and resend the frame;
+                   2026-12-22 version 1.1 (see "VERSION 1.1" below).
 Derived from     : drivers/gpu/drm/tiny/gm12u320.c (mainline Linux)
 Original author  : Hans de Goede <hdegoede@redhat.com>  (gm12u320)
 BeadaPanel port  : JT365 / NXElec (Weidong Zhou — Panel-Link/Status-Link protocol)
@@ -64,6 +66,49 @@ The separate tag_buf from the split branches is retained (the monolithic
 branches build the Panel-Link tag inside draw_buf, clobbering the first ~135
 pixels of the frame). Allocation failures now return -ENOMEM; device-reported
 geometry is sanity-checked before any buffer is sized from it.
+
+VERSION 1.1 (2026-12-22)
+------------------------
+  beada_device.c
+    * The probe tries the panel info request up to 3 times, 500 ms apart,
+      so a transient timeout no longer leaves the panel unbound until the
+      next replug.
+    * Transfer error prints are rate-limited (dev_err_ratelimited, the
+      kernel default of 10 lines per 5 s per call site). The first failed
+      update of a spell logs "Failed to update display", and the first
+      success after it logs "recovered after N failed updates" (both
+      rate-limited too).
+    * The EDID text descriptors take printable ASCII only.
+    * After 5 consecutive failed updates, an update is attempted at most
+      once per 10 s; the skipped ones send nothing, and the next attempt
+      re-sends the stream tag and a full frame.
+    * The info request clears its command buffer before building the
+      request.
+    * One Panel-Link END is sent before the first stream tag after each
+      probe. A module reload restarted the stream mid-frame and left the
+      image shifted until a replug; with the END first it comes back
+      clean (measured on this 5C: 4 of 4 reloads without it shifted, 2
+      of 2 with it were clean). It does not repair a panel that is
+      already shifted. Panel-Link RESET was tried too and wedges the
+      stream, so it is removed.
+    * EDID: the model string is the panel's model name (cleared first,
+      so "5C" no longer reads "5Cojector"), the text descriptor carries
+      the panel's serial number, and the input byte says digital.
+    * File-local symbols are static.
+    * Test builds only (make BEADA_TEST=1): the test_fail module
+      parameter injects probe, stream-tag and short-transfer failures.
+  beada_device.h   fields for the above; unused id field removed.
+  beada_drv.c      MODULE_VERSION("1.1").
+  panelLinkProtocol.c/.h, statusLinkProtocol.c/.h
+    * Helpers nothing calls are removed (fillPLReset, fillSLReset,
+      fillSLResetPL, fillSLResetAN), with the unused raw_video_str;
+      fillPLEnd stays (see beada_device.c above).
+    * The GBK-encoded comments are replaced by English, and trailing
+      whitespace is removed; the code is otherwise unchanged.
+  Makefile         BEADA_TEST=1 adds -DBEADA_TEST.
+  dkms.conf        PACKAGE_VERSION 1.1.
+
+  The Panel-Link tag bytes and the pixel conversion are unchanged.
 
 VERIFIED ON
 -----------

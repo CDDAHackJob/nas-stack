@@ -4,7 +4,10 @@
  *
  * Modified by HackJob, 2026-07-14, from JT365/beada branch ub-6.11.0
  * (commit 9e4d98f1e88c): declarations follow the synchronous buffer
- * design in beada_device.c. See README.provenance.
+ * design in beada_device.c.
+ * Modified by HackJob, 2026-12-22 (1.1): failure counter, back-off time
+ * and test-build fault state; the unused id field and the prototypes of
+ * file-local functions are gone. See README.provenance.
  */
 
 #ifndef _BEADA_DEVICE_H_
@@ -57,6 +60,22 @@ typedef struct _GEOMETRIC_PARA {
 	unsigned int	height_mm;
 } GEOMETRIC_PARA;
 
+#ifdef BEADA_TEST
+/* Fault-injection state, test builds only (see test_fail in beada_device.c). */
+struct beada_test {
+	bool		probe1;
+	bool		nobackoff;
+	bool		tag_armed;
+	bool		tag_reported;
+	unsigned int	tag_secs;
+	unsigned int	short_left;
+	unsigned int	forced;
+	unsigned long	tag_start;
+	unsigned long	tag_until;
+	unsigned long	tag_last;
+};
+#endif
+
 struct beada_device {
 	struct drm_device				dev;
 	struct backlight_device			*bl_dev;
@@ -68,15 +87,9 @@ struct beada_device {
 	STATUSLINK_INFO	info;
 	unsigned int screen;
 	unsigned int version;
-	unsigned char id[8];
 	GEOMETRIC_PARA geometrics;
 
-	/*
- 	* We use fake EDID info so that userspace know that it is dealing with
- 	* an Acer projector, rather then listing this as an "unknown" monitor.
- 	* Note this assumes this driver is only ever used with the Acer C120, if we
- 	* add support for other devices the vendor and model should be parameterized.
- 	*/
+	/* Fixed EDID with this panel's geometry, model and serial filled in. */
 	struct edid s_edid;
 
 	unsigned char	*cmd_buf;
@@ -88,15 +101,21 @@ struct beada_device {
 	unsigned int	misc_rcv_ept;
 	unsigned int	misc_snd_ept;
 	unsigned int	data_snd_ept;
+
+	/* consecutive failed updates, and the earliest next try once backing off */
+	unsigned int	fail_count;
+	unsigned long	next_try;
+	/* send one Panel-Link END before the first stream tag after probe */
+	bool		end_pending;
+#ifdef BEADA_TEST
+	struct beada_test	test;
+#endif
 };
 
 #define to_beada(__dev) container_of(__dev, struct beada_device, dev)
 
-int beada_send_tag(struct beada_device *beada, const char* cmd);
 int beada_misc_request(struct beada_device *beada);
-int beada_buf_copy(void *dst, const struct iosys_map *map, struct drm_framebuffer *fb, struct drm_rect *clip, struct drm_format_conv_state *fmtcnv_state);
 int beada_conn_get_modes(struct drm_connector *connector);
-int beada_edid_block_checksum(u8 *raw_edid);
 void beada_edid_setup(struct beada_device *beada);
 int beada_buffers_init(struct beada_device *beada);
 void beada_fb_mark_dirty(struct drm_framebuffer *fb, const struct iosys_map *map, struct drm_rect *rect, struct drm_format_conv_state *fmtcnv_state);

@@ -170,8 +170,13 @@ class Helper:
                                   env=env, stdout=subprocess.DEVNULL)
         assert wait_port(self.port)
 
-    def data(self, ex, la=b""):
-        open(os.path.join(self.r, "cmd/nas-lan_get-all"), "wb").write(stream(ex, la))
+    def data(self, ex, la=b"", clock=None):
+        """The get-all answer; clock (a box epoch) adds the gate's clock frame."""
+        tail = b""
+        if clock is not None:
+            c = b"%.3f" % clock
+            tail = b"clock %d\n%s" % (len(c), c)
+        open(os.path.join(self.r, "cmd/nas-lan_get-all"), "wb").write(stream(ex, la) + tail)
 
     def argv(self):
         try:
@@ -391,6 +396,24 @@ for t in TABS[1:]:
     br.tab(t)
     ok(br.js("return document.getElementById('content').textContent.indexOf('unavailable since')>=0") is True,
        "%s shows unavailable since" % t)
+# the Panel tab's image view says when the capture failed
+br.tab("Panel")
+CLICK_VIEW = ("[...document.querySelectorAll('#strip button')].find(x=>x.textContent===%s)"
+              ".dispatchEvent(new MouseEvent('click',{bubbles:true})); return 1")
+br.js(CLICK_VIEW % json.dumps("Image"))
+br.pump(0.3)
+ok(br.js("return document.getElementById('content').textContent.indexOf('panel: unavailable since')>=0")
+   is True, "Panel image view shows 'panel: unavailable since'")
+br.js(CLICK_VIEW % json.dumps("Live"))
+br.pump(0.3)
+
+# ---- a press whose start failed reads 'start FAILED' in the strip
+hp.data(BASE, b'{"handed_off":{"button":"scrub-queue","time":%d,"failed":true}}' % BASE["written"])
+ok(br.load(hp.port), "reload with a failed start")
+br.tab("Drives")
+ok(br.js("var s=document.getElementById('strip').textContent;"
+         "return s.indexOf('start FAILED scrub-queue')>=0 && s.indexOf('handed off')<0") is True,
+   "strip shows 'start FAILED scrub-queue', not 'handed off'")
 
 # ---- injected markup shows as text on every tab, through the helper and nas-web
 def xss_check(label, port):
@@ -473,6 +496,32 @@ ok(br.js("return document.getElementById('content').textContent.indexOf('next pr
    "next press time shown")
 ok(br.js("return document.getElementById('content').textContent.indexOf('tonight 03:00: nothing')>=0") is True,
    "tonight line")
+
+# ---- export age: served_at (the box clock when served) against written.
+# 10 min old: the strip warns, and a next-press time between written and
+# served_at is already past, so it is not shown.
+STRIP = "return document.getElementById('strip').textContent"
+old = json.loads(json.dumps(BASE))
+old["buttons"]["next_press"] = BASE["written"] + 300
+hp.data(old, clock=BASE["written"] + 600)
+br.load(hp.port)
+br.tab("Maintenance")
+ok("data from 10 min ago" in br.js(STRIP), "10 min old export: strip banner: %r" % br.js(STRIP))
+ok(br.js("return document.getElementById('content').textContent.indexOf('next press possible after')<0") is True,
+   "next press measured from served_at: already past, not shown")
+hp.clear()
+br.pump(6.5)
+ok(hp.argv().count("get-all") == 1, "old export: one refetch about 5 s later: %s" % hp.argv())
+hp.data(BASE, clock=BASE["written"] + 30)
+br.load(hp.port)
+ok("min ago" not in br.js(STRIP) and "age unknown" not in br.js(STRIP),
+   "30 s old export: no banner: %r" % br.js(STRIP))
+hp.clear()
+br.pump(6.5)
+ok(hp.argv().count("get-all") == 0, "fresh export: no refetch: %s" % hp.argv())
+hp.data(BASE)
+br.load(hp.port)
+ok("age unknown" in br.js(STRIP), "no served_at: strip says age unknown")
 
 hp.stop()
 
@@ -628,8 +677,9 @@ web.stop()
 t = tempfile.mkdtemp(prefix="gui-webcopy.")
 os.makedirs(os.path.join(t, "usr/local/bin"))
 os.makedirs(os.path.join(t, "usr/local/lib/nas-stack"))
-os.symlink(os.path.join(top, "usr/local/lib/nas-stack/allowlist.py"),
-           os.path.join(t, "usr/local/lib/nas-stack/allowlist.py"))
+for mod in ("allowlist.py", "demand.py"):
+    os.symlink(os.path.join(top, "usr/local/lib/nas-stack", mod),
+               os.path.join(t, "usr/local/lib/nas-stack", mod))
 src = open(WEB).read()
 anchor = '          "/iosevka-nas-regular.woff2": ("iosevka-nas-regular.woff2", "font/woff2"),\n'
 ok(src.count(anchor) == 1, "font route anchor")

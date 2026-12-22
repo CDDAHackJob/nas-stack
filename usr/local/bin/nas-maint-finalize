@@ -34,6 +34,7 @@ set -u
 SYSTEMCTL="${NAS_SYSTEMCTL:-systemctl}"
 TIMEOUT_BIN="${NAS_TIMEOUT:-timeout}"
 TIMEDATECTL="${NAS_TIMEDATECTL:-timedatectl}"
+TIMESYNC_FILE="${NAS_TIMESYNC_FILE:-/run/systemd/timesync/synchronized}"
 
 STATE_DIR="${NAS_STATE_DIR:-/var/lib/nas-conky}"
 MAINT_DIR="${NAS_MAINT_STATE_DIR:-/var/lib/nas-maint}"
@@ -323,7 +324,9 @@ fi
 # the one publisher that didn't. Skipping the publish here is safe: the
 # maint-next file keeps its previous record, and poll.lua's own staleness
 # fallback covers the gap exactly as it does for a hang. ------------------
-if "$TIMEDATECTL" show -p NTPSynchronized --value 2>/dev/null | grep -q yes; then
+# Synchronized = at least once since boot (nas-maint's clock_synced rule).
+if [ -e "$TIMESYNC_FILE" ] \
+	|| "$TIMEDATECTL" show -p NTPSynchronized --value 2>/dev/null | grep -q yes; then
 	publish_maint_idle
 else
 	journal_log "maint-next idle publish skipped: clock not NTP-synchronized"

@@ -43,7 +43,7 @@ printf '#!/bin/sh\necho "$*" >> "%s/journal.log"\n' "$R" > "$R/bin/logger"
 chmod +x "$R/bin/smartctl" "$R/bin/timedatectl" "$R/bin/logger"
 
 export PATH="$R/bin:$PATH" NAS_POOL=$POOL NAS_BYID_DIR=$R/byid NAS_BYPATH_DIR=$R/bypath NAS_BAY_TABLE=$R/bays.lua \
-  NAS_SMARTCTL=$R/bin/smartctl NAS_TIMEDATECTL=$R/bin/timedatectl \
+  NAS_SMARTCTL=$R/bin/smartctl NAS_TIMEDATECTL=$R/bin/timedatectl NAS_TIMESYNC_FILE=$R/no-timesync-file \
   NAS_MAINT_STATE_DIR=$R/maint NAS_STATE_DIR=$R/conky NAS_RUN_DIR=$R/run \
   NAS_REPLACE_STDIN_OK=1 NAS_REPLACE_WAIT=20 NAS_REPLACE_POLL=1
 

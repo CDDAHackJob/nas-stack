@@ -1,6 +1,6 @@
 [Unit]
 Description=conky status display on the USB status panel
-Documentation=file:///usr/src/beadadrm-1.0/README.provenance
+Documentation=file:///usr/src/beadadrm-1.1/README.provenance
 Requires=nas-xvfb.service
 After=nas-xvfb.service
 # LOAD-BEARING, NOT BOILERPLATE (BUG-030) -- see nas-xvfb.service's

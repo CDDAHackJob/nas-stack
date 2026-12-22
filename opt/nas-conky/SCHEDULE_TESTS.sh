@@ -36,7 +36,7 @@ printf '#!/bin/sh\nexit 1\n' > "$R/bin/zpool"
 printf '#!/bin/sh\nexit 0\n' > "$R/bin/logger"
 printf '#!/bin/sh\necho yes\n' > "$R/bin/timedatectl"
 chmod +x "$R/bin/"*
-export PATH="$R/bin:$PATH" NAS_ZPOOL=$R/bin/zpool NAS_TIMEDATECTL=$R/bin/timedatectl \
+export PATH="$R/bin:$PATH" NAS_ZPOOL=$R/bin/zpool NAS_TIMEDATECTL=$R/bin/timedatectl NAS_TIMESYNC_FILE=$R/no-timesync-file \
   NAS_MAINT_STATE_DIR=$R/maint NAS_STATE_DIR=$R/conky NAS_RUN_DIR=$R/run \
   NAS_SMART_DRIVES="/dev/fake/a /dev/fake/b" LIB
 for v in NAS_ZPOOL NAS_TIMEDATECTL NAS_MAINT_STATE_DIR NAS_STATE_DIR NAS_RUN_DIR; do

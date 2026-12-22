@@ -147,6 +147,101 @@ finally:
     srv.wait()
 shutil.rmtree(r)
 
+# ============================================================ nas-web demand
+# /api/snapshot and /api/live touch run/nas-demand/web/seen; the first
+# request after 180 s idle also creates wake; a missing demand dir (or a
+# file in its place) never fails a request and is logged once.
+def rm(path):
+    """Remove if present (a control run against old code made nothing)."""
+    if os.path.exists(path):
+        os.remove(path)
+
+
+def age(path, at):
+    """Set path's mtime, creating it first if absent."""
+    open(path, "a").close()
+    os.utime(path, (at, at))
+
+
+def web_root():
+    r = tempfile.mkdtemp(prefix="web-demand.")
+    for d in ("etc/nas-stack", "opt/nas-gui", "var/lib/nas-conky/export", "run/nas-spool/web",
+              "run/nas-spool/web-tmp", "cred", "run/nas-demand/web"):
+        os.makedirs(os.path.join(r, d))
+    shutil.copytree(WWW, os.path.join(r, "opt/nas-gui/www"))
+    open(os.path.join(r, "cred/secret"), "w").write(SECRET + "\n")
+    open(os.path.join(r, "var/lib/nas-conky/export/export.json"), "w").write('{"written": 5}')
+    return r
+
+
+def web_start(r, web=WEB):
+    port = free_port()
+    open(os.path.join(r, "etc/nas-stack/gui.conf"), "w").write("NAS_WEB_PORT=%d\n" % port)
+    err = open(os.path.join(r, "stderr"), "w")
+    env = dict(os.environ, NAS_WEB_TEST_ROOT=r, CREDENTIALS_DIRECTORY=os.path.join(r, "cred"))
+    p = subprocess.Popen([sys.executable, "-I", web], env=env, stderr=err)
+    ok(wait_port(port), "nas-web listens (demand)")
+    return p, port
+
+
+tok = {"X-Nas-Token": SECRET}
+r = web_root()
+dem = os.path.join(r, "run/nas-demand/web")
+srv, port = web_start(r)
+try:
+    t0 = time.time()
+    st, h, b = req(port, "GET", "/api/snapshot", tok)
+    snap = json.loads(b) if st == 200 else {}
+    ok(isinstance(snap.get("served_at"), (int, float)) and abs(snap["served_at"] - t0) < 5,
+       "snapshot carries served_at by the box clock: %s" % snap.get("served_at"))
+    ok(os.path.exists(os.path.join(dem, "seen")) and os.path.exists(os.path.join(dem, "wake")),
+       "first snapshot: seen and wake created")
+    rm(os.path.join(dem, "wake"))
+    age(os.path.join(dem, "seen"), t0 - 60)
+    req(port, "GET", "/api/live", tok)
+    ok(time.time() - os.stat(os.path.join(dem, "seen")).st_mtime < 5
+       and not os.path.exists(os.path.join(dem, "wake")),
+       "live within 180 s: seen touched, no wake")
+    age(os.path.join(dem, "seen"), t0 - 200)
+    req(port, "GET", "/api/snapshot", tok)
+    ok(os.path.exists(os.path.join(dem, "wake")), "snapshot after 200 s idle: wake created")
+    shutil.rmtree(dem)
+    ok(req(port, "GET", "/api/snapshot", tok)[0] == 200 and req(port, "GET", "/api/live", tok)[0] == 503,
+       "demand dir missing: snapshot 200, live answers as before")
+    open(dem, "w").close()
+    ok(req(port, "GET", "/api/snapshot", tok)[0] == 200, "a file in place of the dir: snapshot 200")
+finally:
+    srv.terminate()
+    srv.wait()
+msgs = [l for l in open(os.path.join(r, "stderr")) if "cannot record GUI demand" in l]
+ok(len(msgs) == 1, "failed record logged once: %d" % len(msgs))
+shutil.rmtree(r)
+
+# control: a nas-web that records without the catch fails the request
+r = web_root()
+t = tempfile.mkdtemp(prefix="web-copy.")
+os.makedirs(os.path.join(t, "usr/local/bin"))
+os.symlink(os.path.join(top, "usr/local/lib"), os.path.join(t, "usr/local/lib"))
+src = open(WEB).read()
+anchor = "            self.server.demand()\n            return self.reply(200, json.dumps(snapshot())"
+ok(src.count(anchor) == 1, "demand call anchor")
+open(os.path.join(t, "usr/local/bin/nas-web"), "w").write(src.replace(
+    anchor, "            DEMAND_MOD.record(p(DEMAND))\n"
+    "            return self.reply(200, json.dumps(snapshot())"))
+shutil.rmtree(os.path.join(r, "run/nas-demand/web"))
+srv, port = web_start(r, os.path.join(t, "usr/local/bin/nas-web"))
+try:
+    try:
+        st = req(port, "GET", "/api/snapshot", tok)[0]
+    except Exception:
+        st = None
+    ok(st != 200, "control: uncaught record with no dir fails the snapshot (%s)" % st)
+finally:
+    srv.terminate()
+    srv.wait()
+shutil.rmtree(r)
+shutil.rmtree(t)
+
 # ============================================================ helper
 r = tempfile.mkdtemp(prefix="helper-tests.")
 gdir = os.path.join(r, "gui")
@@ -199,6 +294,14 @@ try:
        "helper snapshot parsed from get-all")
     ok(argv() == [["ssh", "-F", os.path.join(gdir, "ssh_config"), "nas-lan", "get-all"]],
        "LAN up: one ssh via nas-lan: %s" % argv())
+    ok("served_at" not in snap, "get-all without a clock frame: no served_at")
+    open(os.path.join(r, "cmd", "nas-lan_get-all"), "wb").write(stream + b"clock 14\n1700000000.250")
+    snap = json.loads(req(port, "GET", "/api/snapshot", tok)[2])
+    ok(snap.get("served_at") == 1700000000.25 and snap.get("export") == {"written": 7},
+       "get-all with a clock frame: served_at from it: %s" % snap.get("served_at"))
+    open(os.path.join(r, "cmd", "nas-lan_get-all"), "wb").write(stream[:-20])
+    ok(req(port, "GET", "/api/snapshot", tok)[0] == 502, "get-all missing a frame: 502")
+    open(os.path.join(r, "cmd", "nas-lan_get-all"), "wb").write(stream)
     clear()
     for bad in ("/api/press/ack", "/api/press/-oProxyCommand=x", "/api/press/short-queue%20-o",
                 "/api/press/snapshot", "/api/press/"):
@@ -455,8 +558,8 @@ finally:
 
 # controls for the first block: each check fails with its code path broken
 # (a) snapshot starting the stream
-t, path = helper_copy("def snapshot():\n    parts = STREAM.files()",
-                      "def snapshot():\n    STREAM.touch()\n    parts = STREAM.files()")
+t, path = helper_copy("def snapshot():\n    got = STREAM.files()",
+                      "def snapshot():\n    STREAM.touch()\n    got = STREAM.files()")
 h = LiveHelper("stream", helper=path)
 try:
     req(h.port, "GET", "/api/snapshot", h.tok)

@@ -1,6 +1,7 @@
 // NAS status GUI: one static bundle, served by nas-web on the box and by
 // the device helper elsewhere. Both serve the same three endpoints:
-//   GET  /api/snapshot        {export, last_action, panel (base64 PNG)}
+//   GET  /api/snapshot        {export, last_action, panel (base64 PNG),
+//                             served_at (NAS epoch; absent if unknown)}
 //   GET  /api/live            {record, age}: the panel's live record, or
 //                             503 {state: connecting | busy | no data}
 //   POST /api/press/<button>  {reply: queued | busy | error}
@@ -20,7 +21,7 @@
     ['backups', 'Backups'], ['maintenance', 'Maintenance'], ['pool', 'Pool'],
     ['events', 'Events'], ['power', 'Power'], ['health', 'Box health']];
   var TAB_SOURCES = {
-    panel: ['panel'], drives: ['poll', 'smart_state'], network: ['poll', 'wg'],
+    panel: ['panel'], drives: ['drives_poll', 'smart_state'], network: ['poll', 'wg'],
     backups: ['snapshots', 'backup'], maintenance: ['maint', 'scan'],
     pool: ['zpool_list', 'zpool_status', 'zfs_list'], events: ['events'],
     power: ['ups', 'ups_gate'], health: ['doctor']
@@ -78,11 +79,20 @@
     return (i ? n.toFixed(n < 10 ? 2 : 1) : String(n)) + u[i];
   }
   function val(v, suffix) { return v === undefined || v === null ? '-' : String(v) + (suffix || ''); }
-  // NAS time now, estimated without comparing clocks across machines.
+  // NAS time now, estimated without comparing clocks across machines:
+  // the server's served_at (the NAS clock when it answered) plus the time
+  // since the fetch. Without served_at, the export's own written time.
   function nasNow() {
-    var ex = S.snap && S.snap.export;
-    if (!ex || !ex.written) return null;
-    return ex.written + (Date.now() - S.fetchedAt) / 1000;
+    var snap = S.snap, ex = snap && snap.export;
+    var base = snap && typeof snap.served_at === 'number' ? snap.served_at : ex && ex.written;
+    if (!base) return null;
+    return base + (Date.now() - S.fetchedAt) / 1000;
+  }
+  // Seconds export.json was old when served, or null when unknown.
+  function exportAge() {
+    var snap = S.snap, ex = snap && snap.export;
+    if (!ex || !ex.written || typeof snap.served_at !== 'number') return null;
+    return snap.served_at - ex.written;
   }
   function ex() { return (S.snap && S.snap.export) || {}; }
   function toggleKey(key) {
@@ -126,6 +136,15 @@
         var bin = atob(snap.panel), buf = new Uint8Array(bin.length);
         for (var i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
         S.panelUrl = URL.createObjectURL(new Blob([buf], { type: 'image/png' }));
+      }
+      // An old export means the NAS was idle: this request woke the
+      // export, so fetch again once it has had time to run.
+      var age = exportAge();
+      if (age !== null && age > 120 && !S.refetched) {
+        S.refetched = true;
+        setTimeout(function () { fetchSnap(false); }, 5000);
+      } else if (age !== null && age <= 120) {
+        S.refetched = false;
       }
       checkPress();
     }).catch(function () {
@@ -518,6 +537,9 @@
   VIEWS.panel = function (box) {
     box.className = 'panel';
     if (S.view === 'live') { drawLive(box); return; }
+    // render() skips the source notes for this tab; the image view needs
+    // its own, or a failed capture leaves an old image looking current.
+    unavailable(box, ['panel']);
     if (!S.panelUrl) { add(box, el('div', 'unavail', 'panel image unavailable')); return; }
     var img = el('img');
     img.src = S.panelUrl;
@@ -771,10 +793,20 @@
         'live ' + (word || (age === null ? 'connecting' : Math.round(age) + ' s old'))));
     }
     add(s, el('span', stale ? 'stale' : '', 'data as of ' + (e.ts ? when(e.ts) : '-')));
+    var exAge = exportAge();
+    if (exAge !== null && exAge > 120) {
+      add(s, el('span', 'warn', 'data from ' + Math.round(exAge / 60) + ' min ago'));
+    } else if (S.snap && exAge === null) {
+      add(s, el('span', 'stale', 'age unknown'));
+    }
     add(s, el('span', 'dot ' + (S.lastOk === null ? '' : S.lastOk ? 'ok' : 'bad')));
     if (S.tab !== 'panel') add(s, el('span', e.events_unacked ? 'warn' : '', 'events ' + val(e.events_unacked)));
     var la = (S.snap && S.snap.last_action) || {}, parts = [];
-    if (la.handed_off) parts.push('handed off ' + la.handed_off.button + ' ' + when(la.handed_off.time));
+    if (la.handed_off && la.handed_off.failed) {
+      add(s, el('span', 'warn', 'start FAILED ' + la.handed_off.button + ' ' + when(la.handed_off.time)));
+    } else if (la.handed_off) {
+      parts.push('handed off ' + la.handed_off.button + ' ' + when(la.handed_off.time));
+    }
     if (la.refused) parts.push('refused ' + la.refused.button + ' (' + (REASONS[la.refused.code] || la.refused.code) +
       ') ' + when(la.refused.time));
     if (S.pressReply) parts.push(S.pressReply);

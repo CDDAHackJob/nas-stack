@@ -130,7 +130,7 @@ writer() {  # writer <id>
   done
 }
 archpass() {
-  env PATH="$R/bin:$PATH" NAS_TIMEDATECTL=$R/bin/timedatectl \
+  env PATH="$R/bin:$PATH" NAS_TIMEDATECTL=$R/bin/timedatectl NAS_TIMESYNC_FILE=$R/no-timesync-file \
     NAS_SYSTEMD_NOTIFY=$R/bin/systemd-notify NAS_ZPOOL=$R/bin/zpool \
     NAS_MAINT_STATE_DIR=$R/maint NAS_STATE_DIR=$C NAS_RUN_DIR=$R/run \
     sh "$MAINT" scheduled-run > /dev/null 2>&1

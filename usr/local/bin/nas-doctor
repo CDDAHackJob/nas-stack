@@ -115,6 +115,8 @@ A path /usr/local/sbin/nas-remote-gate     exec
 # The allowlist module nas-export, nas-web and the gate all load: without it
 # each fails at start. Not an executable, so the surprise pass never sees it.
 A path /usr/local/lib/nas-stack/allowlist.py file
+# The demand-marker module nas-web and the gate load (the same rule).
+A path /usr/local/lib/nas-stack/demand.py  file
 
 # --- B: units --------------------------------------------------------------
 # xvfb FIRST: conky and fbcopy carry Requires=nas-xvfb.service, so one dead
@@ -125,6 +127,7 @@ B unit nas-conky.service            running
 B unit nas-fanctl.service           running
 B unit nas-web.service              running
 B unit nas-remote-request.path      running
+B unit nas-export-wake.path         running
 B unit ssh-remote.service           running
 # Other always-on services a particular box depends on (its git host, its
 # VPN) are site data: declare them in the site manifest, same row format.
@@ -202,6 +205,9 @@ D path /run/nas-conky                      dir:700
 D path /run/nas-spool                      dir:755
 D path /run/nas-spool/web                  dir:700
 D path /run/nas-spool/remote               dir:700
+D path /run/nas-demand                     dir:755
+D path /run/nas-demand/web                 dir:755
+D path /run/nas-demand/remote              dir:755
 D path /run/nas-remote                     dir:700
 D path /var/lib/nas-remote                 dir:755
 D path /var/lib/nas-remote/last-accepted   file
@@ -225,10 +231,13 @@ E path /var/lib/nas-conky/heartbeats/smart hb:@smart=nas-events-smart.service
 E path /var/lib/nas-conky/heartbeats/maint hb:@maint=nas-maint.service
 E path /var/lib/nas-conky/events-status    fresh:120
 E path /var/lib/nas-conky/pool-state       freshts:180
-# GUI export: poll.lua writes poll.json every 60 s, the fast exporter
-# export.json every 60 s, the slow exporter slow.json every 30 min.
+# GUI export: poll.lua writes poll.json every 60 s, the slow exporter
+# slow.json every 30 min. The fast exporter writes export.json every 60 s
+# while a GUI is open and at least every 15 min (its FLOOR) otherwise.
+# The floor run lands on the first 60 s tick at or past FLOOR (up to
+# 959 s): the bound is FLOOR plus two timer periods.
 E path /run/nas-conky/poll.json            fresh:180
-E path /var/lib/nas-conky/export/export.json fresh:180
+E path /var/lib/nas-conky/export/export.json fresh:1020
 E path /var/lib/nas-conky/export-cache/slow.json fresh:2400
 # The Live view: poll.lua rewrites live.json every 2 s tick, under a pcall
 # that keeps a failing writer off the panel; a stale file is its only sign.
@@ -360,15 +369,25 @@ stale_hints() {
 }
 
 # The clock every age in the freshness group is measured against, and the
-# condition maint, backup and both feeders refuse to write without (BUG-031,
-# BUG-072). An unsynced clock explains a grey panel before any heartbeat does.
+# condition maint, backup, both feeders and the GUI buttons refuse to write
+# without (BUG-031, BUG-072). They trust it once it has synchronized at
+# least once since boot (timesyncd's synchronized file), so an NTP outage
+# after that is OK here, with the last contact shown; only a clock that
+# never synced this boot is a FAIL. An unsynced clock explains a grey
+# panel before any heartbeat does.
 check_clock() {
 	_sync=$(timeout 10 timedatectl show -p NTPSynchronized --value 2>/dev/null)
-	case $_sync in
-	yes) emit OK "clock" "NTP-synchronized" ;;
-	no)  emit FAIL "clock" "NOT NTP-synchronized -- ages below use it; maint, backup and feeders decline to write" ;;
-	*)   emit ERR "clock" "timedatectl unreadable" ;;
-	esac
+	_tsf=/run/systemd/timesync/synchronized
+	if [ "$_sync" = yes ]; then
+		emit OK "clock" "NTP-synchronized"
+	elif [ -e "$_tsf" ]; then
+		_last=$(date -d "@$(stat -c %Y "$_tsf" 2>/dev/null)" '+%Y-%m-%d %H:%M' 2>/dev/null)
+		emit OK "clock" "synchronized this boot; no NTP contact since ${_last:-unknown}"
+	elif [ "$_sync" = no ]; then
+		emit FAIL "clock" "NOT NTP-synchronized this boot -- ages below use it; maint, backup and feeders decline to write"
+	else
+		emit ERR "clock" "timedatectl unreadable"
+	fi
 }
 
 # ---------------------------------------------------------------------------
@@ -838,6 +857,56 @@ check_driver() {
 		else
 			emit OK "panel DRM connector" "$(basename "$_hits"): $_status, $_enabled"
 		fi
+	fi
+
+	check_panel_transfers
+}
+
+# Panel USB transfer errors this boot, from the kernel log. The driver's
+# three messages are matched by their own text: "Failed to update display"
+# is printed against the USB device ("usb <port>: ..."), so it carries no
+# "beada". Driver 1.0 logs it once per load; 1.1 once per failure spell, and
+# 1.1 rate-limits every transfer message; either way a count can be low.
+# The journal's exit status rides along as a last "RC n" line, so a read
+# that failed or timed out is never an empty, healthy-looking log.
+# NAS_DOCTOR_JOURNAL (a command name) is the test seam.
+check_panel_transfers() {
+	_jc=${NAS_DOCTOR_JOURNAL:-journalctl}
+	if ! command -v "$_jc" >/dev/null 2>&1; then
+		emit ERR "panel USB transfers" "$_jc not on PATH"
+		return
+	fi
+	_tx=$({ timeout 10 "$_jc" -k -b -o short-unix -q --no-pager 2>/dev/null; echo "RC $?"; } \
+		| grep -E '^RC [0-9]+$|usb_bulk_msg\(\) error|short pixel transfer|Failed to update display' \
+		| awk -v now="$(date +%s)" '
+			/^RC [0-9]+$/ { rc = $2; next }
+			{ t = int($1); n++; if (t > last) last = t; if (now - t <= 900) r++ }
+			END { printf "%d %d %d %d\n", rc, n, r, last }')
+	read -r _rc _n _r _last <<EOF
+$_tx
+EOF
+	if [ "$_rc" -ne 0 ]; then
+		# journalctl exits 1 for a user with no readable journal files.
+		if [ "$(id -u)" -ne 0 ]; then
+			emit PRIV "panel USB transfers" "kernel log unreadable ($_jc exit $_rc; may need root)"
+		else
+			emit ERR "panel USB transfers" "kernel log unreadable ($_jc exit $_rc)"
+		fi
+		return
+	fi
+	if [ "$_n" -eq 0 ]; then
+		if [ "$(id -u)" -ne 0 ]; then
+			emit PRIV "panel USB transfers" "none visible (the kernel log may need root)"
+		else
+			emit OK "panel USB transfers" "no transfer errors this boot"
+		fi
+		return
+	fi
+	_at=$(date -d "@$_last" '+%H:%M')
+	if [ "$_r" -gt 0 ]; then
+		emit FAIL "panel USB transfers" "$_r transfer errors in the last 15 min (last at $_at; journalctl -k; a panel replug can log some; count can be low)"
+	else
+		emit OK "panel USB transfers" "none in the last 15 min ($_n this boot, last at $_at; count can be low)"
 	fi
 }
 

@@ -31,6 +31,7 @@ ZPOOL="${NAS_ZPOOL:-zpool}"
 SMARTCTL="${NAS_SMARTCTL:-smartctl}"
 SYSTEMCTL="${NAS_SYSTEMCTL:-systemctl}"
 TIMEDATECTL="${NAS_TIMEDATECTL:-timedatectl}"
+TIMESYNC_FILE="${NAS_TIMESYNC_FILE:-/run/systemd/timesync/synchronized}"
 # Not one of the four the spec names explicitly, but the same rule
 # ("every external binary MUST be invoked through an overridable
 # variable") applies on its face -- BUILDER'S JUDGEMENT CALL, see report.
@@ -181,7 +182,18 @@ log_event() {
 # that can WRITE STATE must assert this -- not just service_main's step
 # 0.1. Shared here because it now has FOUR call sites: the service entry
 # point and each of suspend/skip/run, which all bootstrap-and-mutate.
+#
+# Trusted = synchronized at least once since boot: timesyncd creates
+# TIMESYNC_FILE (tmpfs) on its first sync and touches it on each later
+# one. After that the clock free-runs, drifting seconds a day, while the
+# kernel's NTPSynchronized turns "no" about 8 h after the last NTP
+# contact; that alone must not stop the stack writing (2026-12-21: an
+# outage greyed the panel and blinded the fans for 8 h). The file is
+# tested first, so timedatectl (which bus-activates timedated) runs
+# only while it is absent: before the first sync, or under another
+# NTP client.
 clock_synced() {
+	[ -e "$TIMESYNC_FILE" ] && return 0
 	[ "$($TIMEOUT_BIN 10 "$TIMEDATECTL" show -p NTPSynchronized --value 2>/dev/null)" = "yes" ]
 }
 
@@ -223,120 +235,245 @@ fmt_date() {
 	date -d "@$1" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "@$1"
 }
 
+# Date helpers. The *_v forms set DH_R (and the civil ones DH_L* / DH_C*)
+# instead of printing, and remember every `date` answer in this shell
+# (variables _MY_<epoch> and _ME_<y>_<m>_<d>): each `date` costs ~3 ms,
+# and one `status` asks for the same few dates dozens of times. Call a
+# *_v form directly, never inside $(...), or its memo dies with the
+# subshell. Each *_v function prefixes its own variables (DH_<tag>_),
+# since they share the caller's namespace. Calendar steps (weekday, day
+# and month arithmetic) are pure shell arithmetic; only "which local
+# date is this epoch" and "which epoch is 03:00 local on this date" ask
+# `date`, so DST stays the system's business. The plain forms below
+# print the same values for callers that want text.
+
+# Days since 1970-01-01 of the civil date $1-$2-$3 -> DH_CDAYS (years
+# from 1970 on; Hinnant's days_from_civil).
+days_from_civil() {
+	DH_dfc_y=$1
+	[ "$2" -le 2 ] && DH_dfc_y=$((DH_dfc_y - 1))
+	DH_dfc_era=$((DH_dfc_y / 400))
+	DH_dfc_yoe=$((DH_dfc_y - DH_dfc_era * 400))
+	DH_dfc_doy=$(( (153 * (($2 + 9) % 12) + 2) / 5 + $3 - 1 ))
+	DH_dfc_doe=$((DH_dfc_yoe * 365 + DH_dfc_yoe / 4 - DH_dfc_yoe / 100 + DH_dfc_doy))
+	DH_CDAYS=$((DH_dfc_era * 146097 + DH_dfc_doe - 719468))
+}
+
+# The civil date of day number $1 -> DH_CY DH_CM DH_CD (inverse of the
+# above).
+civil_from_days() {
+	DH_cfd_z=$(($1 + 719468))
+	DH_cfd_era=$((DH_cfd_z / 146097))
+	DH_cfd_doe=$((DH_cfd_z - DH_cfd_era * 146097))
+	DH_cfd_yoe=$(( (DH_cfd_doe - DH_cfd_doe / 1460 + DH_cfd_doe / 36524 \
+		- DH_cfd_doe / 146096) / 365 ))
+	DH_cfd_doy=$((DH_cfd_doe - (365 * DH_cfd_yoe + DH_cfd_yoe / 4 - DH_cfd_yoe / 100)))
+	DH_cfd_mp=$(( (5 * DH_cfd_doy + 2) / 153 ))
+	DH_CD=$((DH_cfd_doy - (153 * DH_cfd_mp + 2) / 5 + 1))
+	if [ "$DH_cfd_mp" -lt 10 ]; then DH_CM=$((DH_cfd_mp + 3)); else DH_CM=$((DH_cfd_mp - 9)); fi
+	DH_CY=$((DH_cfd_yoe + DH_cfd_era * 400))
+	[ "$DH_CM" -le 2 ] && DH_CY=$((DH_CY + 1))
+	return 0
+}
+
+# ISO weekday (1=Mon .. 7=Sun) of day number $1 -> DH_WD. Day 0 was a
+# Thursday.
+weekday_of_days() { DH_WD=$(( ($1 + 3) % 7 + 1 )); }
+
+# Local civil date of epoch $1 -> DH_LY DH_LM DH_LD (no leading zeros).
+local_ymd_v() {
+	case "$1" in
+		''|*[!0-9]*) DH_ly_hit="" ;;
+		*) eval "DH_ly_hit=\${_MY_$1:-}" ;;
+	esac
+	if [ -z "$DH_ly_hit" ]; then
+		DH_ly_hit="$(date -d "@$1" '+%Y %-m %-d')"
+		case "$1" in ''|*[!0-9]*) ;; *) eval "_MY_$1=\$DH_ly_hit" ;; esac
+	fi
+	DH_LY=${DH_ly_hit%% *}
+	DH_ly_rest=${DH_ly_hit#* }
+	DH_LM=${DH_ly_rest%% *}
+	DH_LD=${DH_ly_rest#* }
+}
+
+# Epoch of 03:00 local on civil date $1-$2-$3 -> DH_R.
+ep0300_v() {
+	DH_e3_k="_ME_$1_$2_$3"
+	eval "DH_R=\${$DH_e3_k:-}"
+	[ -n "$DH_R" ] && return 0
+	DH_e3_m=$2; [ "$2" -lt 10 ] && DH_e3_m="0$2"
+	DH_e3_d=$3; [ "$3" -lt 10 ] && DH_e3_d="0$3"
+	DH_R="$(epoch_for_date_0300 "$1-$DH_e3_m-$DH_e3_d")"
+	eval "$DH_e3_k=\$DH_R"
+}
+
+# Day of month of the n-th ($3) Sunday of $1-$2 -> DH_DAY.
+nth_sunday_v() {
+	days_from_civil "$1" "$2" 1
+	weekday_of_days "$DH_CDAYS"
+	if [ "$DH_WD" -eq 7 ]; then DH_ns_first=1; else DH_ns_first=$((7 - DH_WD + 1)); fi
+	DH_DAY=$((DH_ns_first + ($3 - 1) * 7))
+}
+
+# Epoch of 03:00 on the Sunday at-or-before epoch $1 -> DH_R.
+last_sunday_v() {
+	local_ymd_v "$1"
+	days_from_civil "$DH_LY" "$DH_LM" "$DH_LD"
+	weekday_of_days "$DH_CDAYS"
+	DH_ls_off=$DH_WD; [ "$DH_WD" -eq 7 ] && DH_ls_off=0
+	civil_from_days $((DH_CDAYS - DH_ls_off))
+	ep0300_v "$DH_CY" "$DH_CM" "$DH_CD"
+}
+
+next_short_v() {
+	DH_nsh_after=$1
+	last_sunday_v "$DH_nsh_after"
+	while [ "$DH_R" -le "$DH_nsh_after" ]; do
+		# Next Sunday 03:00 by the calendar. +7*DAY alone lands on
+		# 02:00 or 04:00 when a DST change falls inside the week; +12 h
+		# then snapping back to Sunday 03:00 is exact either way.
+		last_sunday_v $((DH_R + 7 * DAY + 12 * HOUR))
+	done
+}
+
+scrub_cand_v() {
+	DH_sc_now=$1
+	local_ymd_v "$DH_sc_now"
+	DH_sc_y=$DH_LY; DH_sc_m=$DH_LM
+	nth_sunday_v "$DH_sc_y" "$DH_sc_m" 1
+	ep0300_v "$DH_sc_y" "$DH_sc_m" "$DH_DAY"
+	[ "$DH_R" -le "$DH_sc_now" ] && return 0
+	if [ "$DH_sc_m" -eq 1 ]; then
+		DH_sc_y=$((DH_sc_y - 1)); DH_sc_m=12
+	else
+		DH_sc_m=$((DH_sc_m - 1))
+	fi
+	nth_sunday_v "$DH_sc_y" "$DH_sc_m" 1
+	ep0300_v "$DH_sc_y" "$DH_sc_m" "$DH_DAY"
+}
+
+next_scrub_v() {
+	DH_nsc_after=$1
+	local_ymd_v "$DH_nsc_after"
+	DH_nsc_y=$DH_LY; DH_nsc_m=$DH_LM
+	DH_nsc_i=0
+	while [ "$DH_nsc_i" -lt 15 ]; do
+		nth_sunday_v "$DH_nsc_y" "$DH_nsc_m" 1
+		ep0300_v "$DH_nsc_y" "$DH_nsc_m" "$DH_DAY"
+		[ "$DH_R" -gt "$DH_nsc_after" ] && return 0
+		if [ "$DH_nsc_m" -eq 12 ]; then
+			DH_nsc_y=$((DH_nsc_y + 1)); DH_nsc_m=1
+		else
+			DH_nsc_m=$((DH_nsc_m + 1))
+		fi
+		DH_nsc_i=$((DH_nsc_i + 1))
+	done
+	DH_R=""
+}
+
+# Quarterly anchor: 3rd Sunday of Jan/Apr/Jul/Oct.
+long_cand_v() {
+	DH_lc_now=$1
+	local_ymd_v "$DH_lc_now"
+	DH_lc_y=$DH_LY
+	DH_lc_best=""
+	for DH_lc_qm in 1 4 7 10; do
+		nth_sunday_v "$DH_lc_y" "$DH_lc_qm" 3
+		ep0300_v "$DH_lc_y" "$DH_lc_qm" "$DH_DAY"
+		if [ "$DH_R" -le "$DH_lc_now" ]; then
+			[ -z "$DH_lc_best" ] || [ "$DH_R" -gt "$DH_lc_best" ] && DH_lc_best="$DH_R"
+		fi
+	done
+	if [ -z "$DH_lc_best" ]; then
+		nth_sunday_v $((DH_lc_y - 1)) 10 3
+		ep0300_v $((DH_lc_y - 1)) 10 "$DH_DAY"
+		DH_lc_best=$DH_R
+	fi
+	DH_R=$DH_lc_best
+}
+
+next_long_v() {
+	DH_nl_after=$1
+	local_ymd_v "$DH_nl_after"
+	DH_nl_y=$DH_LY
+	DH_nl_i=0
+	while [ "$DH_nl_i" -lt 8 ]; do
+		for DH_nl_qm in 1 4 7 10; do
+			nth_sunday_v "$DH_nl_y" "$DH_nl_qm" 3
+			ep0300_v "$DH_nl_y" "$DH_nl_qm" "$DH_DAY"
+			[ "$DH_R" -gt "$DH_nl_after" ] && return 0
+		done
+		DH_nl_y=$((DH_nl_y + 1))
+		DH_nl_i=$((DH_nl_i + 1))
+	done
+	DH_R=""
+}
+
+candidate_v() {
+	case "$1" in
+		short) last_sunday_v "$2" ;;
+		scrub) scrub_cand_v "$2" ;;
+		long)  long_cand_v "$2" ;;
+	esac
+}
+
+next_after_v() {
+	case "$1" in
+		short) next_short_v "$2" ;;
+		scrub) next_scrub_v "$2" ;;
+		long)  next_long_v "$2" ;;
+	esac
+}
+
+# 03:00 local today if still ahead of epoch $1, else tomorrow -> DH_R.
+next_window_v() {
+	DH_nw_now=$1
+	local_ymd_v "$DH_nw_now"
+	ep0300_v "$DH_LY" "$DH_LM" "$DH_LD"
+	if [ "$DH_R" -le "$DH_nw_now" ]; then
+		days_from_civil "$DH_LY" "$DH_LM" "$DH_LD"
+		civil_from_days $((DH_CDAYS + 1))
+		ep0300_v "$DH_CY" "$DH_CM" "$DH_CD"
+	fi
+}
+
+# Printing forms.
+
 # Epoch of 03:00 local on a given YYYY-MM-DD.
 epoch_for_date_0300() {
 	date -d "$1 03:00:00" +%s
 }
 
 # Epoch of 03:00 on the Sunday at-or-before the given epoch.
-last_sunday_epoch() {
-	ref="$1"
-	wd="$(date -d "@$ref" +%u)"   # 1=Mon .. 7=Sun
-	off=$wd; [ "$wd" = "7" ] && off=0
-	refdate="$(date -d "@$ref" +%Y-%m-%d)"
-	d="$(date -d "$refdate -$off days" +%Y-%m-%d)"
-	epoch_for_date_0300 "$d"
-}
+last_sunday_epoch() { last_sunday_v "$1"; echo "$DH_R"; }
 
-next_short_anchor_after() {
-	after="$1"
-	cur="$(last_sunday_epoch "$after")"
-	while [ "$cur" -le "$after" ]; do
-		# Next Sunday 03:00 by the calendar. cur + 7*DAY alone lands on
-		# 02:00 or 04:00 when a DST change falls inside the week; +12 h
-		# then snapping back to Sunday 03:00 is exact either way.
-		cur="$(last_sunday_epoch "$((cur + 7 * DAY + 12 * HOUR))")"
-	done
-	echo "$cur"
-}
+next_short_anchor_after() { next_short_v "$1"; echo "$DH_R"; }
 
 # YYYY-MM-DD of the n-th Sunday of $1-$2 (year, month).
 nth_sunday_of_month() {
-	y="$1"; m="$2"; n="$3"
-	wd="$(date -d "$y-$m-01" +%u)"
-	if [ "$wd" -eq 7 ]; then first=1; else first=$((7 - wd + 1)); fi
-	day=$((first + (n - 1) * 7))
-	date -d "$y-$m-01 +$((day - 1)) days" +%Y-%m-%d
+	nth_sunday_v "$1" "$2" "$3"
+	printf '%04d-%02d-%02d\n' "$1" "$2" "$DH_DAY"
 }
 
-scrub_candidate_anchor() {
-	now="$1"
-	y="$(date -d "@$now" +%Y)"; m="$(date -d "@$now" +%-m)"
-	ds="$(nth_sunday_of_month "$y" "$m" 1)"
-	ep="$(epoch_for_date_0300 "$ds")"
-	if [ "$ep" -le "$now" ]; then
-		echo "$ep"
-	else
-		pm="$(date -d "$y-$m-01 -1 month" +%Y-%m)"
-		py="${pm%-*}"; pmo="${pm#*-}"
-		ds="$(nth_sunday_of_month "$py" "$pmo" 1)"
-		epoch_for_date_0300 "$ds"
-	fi
-}
+scrub_candidate_anchor() { scrub_cand_v "$1"; echo "$DH_R"; }
 
 next_scrub_anchor_after() {
-	after="$1"
-	y="$(date -d "@$after" +%Y)"; m="$(date -d "@$after" +%-m)"
-	i=0
-	while [ "$i" -lt 15 ]; do
-		ds="$(nth_sunday_of_month "$y" "$m" 1)"
-		ep="$(epoch_for_date_0300 "$ds")"
-		if [ "$ep" -gt "$after" ]; then echo "$ep"; return 0; fi
-		nm="$(date -d "$y-$m-01 +1 month" +%Y-%m)"
-		y="${nm%-*}"; m="${nm#*-}"
-		i=$((i + 1))
-	done
+	next_scrub_v "$1"
+	[ -z "$DH_R" ] || echo "$DH_R"
 }
 
-# Quarterly anchor: 3rd Sunday of Jan/Apr/Jul/Oct.
-long_candidate_anchor() {
-	now="$1"
-	y="$(date -d "@$now" +%Y)"
-	best=""
-	for qm in 1 4 7 10; do
-		ds="$(nth_sunday_of_month "$y" "$qm" 3)"
-		ep="$(epoch_for_date_0300 "$ds")"
-		if [ "$ep" -le "$now" ]; then
-			[ -z "$best" ] || [ "$ep" -gt "$best" ] && best="$ep"
-		fi
-	done
-	if [ -z "$best" ]; then
-		py=$((y - 1))
-		ds="$(nth_sunday_of_month "$py" 10 3)"
-		best="$(epoch_for_date_0300 "$ds")"
-	fi
-	echo "$best"
-}
+long_candidate_anchor() { long_cand_v "$1"; echo "$DH_R"; }
 
 next_long_anchor_after() {
-	after="$1"
-	y="$(date -d "@$after" +%Y)"
-	i=0
-	while [ "$i" -lt 8 ]; do
-		for qm in 1 4 7 10; do
-			ds="$(nth_sunday_of_month "$y" "$qm" 3)"
-			ep="$(epoch_for_date_0300 "$ds")"
-			if [ "$ep" -gt "$after" ]; then echo "$ep"; return 0; fi
-		done
-		y=$((y + 1))
-		i=$((i + 1))
-	done
+	next_long_v "$1"
+	[ -z "$DH_R" ] || echo "$DH_R"
 }
 
-candidate_anchor_for() {
-	case "$1" in
-		short) last_sunday_epoch "$2" ;;
-		scrub) scrub_candidate_anchor "$2" ;;
-		long)  long_candidate_anchor "$2" ;;
-	esac
-}
+candidate_anchor_for() { candidate_v "$1" "$2"; echo "$DH_R"; }
 
 next_anchor_after() {
-	case "$1" in
-		short) next_short_anchor_after "$2" ;;
-		scrub) next_scrub_anchor_after "$2" ;;
-		long)  next_long_anchor_after "$2" ;;
-	esac
+	next_after_v "$1" "$2"
+	[ -z "$DH_R" ] || echo "$DH_R"
 }
 
 task_late_days() {
@@ -349,22 +486,25 @@ task_early_days() {
 # next-due date for a task: if its current candidate anchor is already
 # closed (last-closed >= candidate), the next occurrence; else the
 # candidate itself (still owed, or upcoming).
-next_due_for() {
-	task="$1"; now="$2"
-	candidate="$(candidate_anchor_for "$task" "$now")"
-	closed="$(task_anchor_ts "$task")"
-	if [ "$closed" -ge "$candidate" ]; then
+next_due_v() {
+	DH_nd_task=$1
+	candidate_v "$DH_nd_task" "$2"
+	case "$DH_nd_task" in
+		short) DH_nd_closed=$SHORT_ANCHOR_TS ;;
+		scrub) DH_nd_closed=$SCRUB_ANCHOR_TS ;;
+		long)  DH_nd_closed=$LONG_ANCHOR_TS ;;
+	esac
+	if [ "$DH_nd_closed" -ge "$DH_R" ]; then
 		# Step past every closed anchor: a short fulfilled early holds
 		# next Sunday as closed, so its next due is the Sunday after.
-		nd="$(next_anchor_after "$task" "$candidate")"
-		while [ -n "$nd" ] && [ "$closed" -ge "$nd" ]; do
-			nd="$(next_anchor_after "$task" "$nd")"
+		next_after_v "$DH_nd_task" "$DH_R"
+		while [ -n "$DH_R" ] && [ "$DH_nd_closed" -ge "$DH_R" ]; do
+			next_after_v "$DH_nd_task" "$DH_R"
 		done
-		echo "$nd"
-	else
-		echo "$candidate"
 	fi
 }
+
+next_due_for() { next_due_v "$1" "$2"; echo "$DH_R"; }
 
 # ---------------------------------------------------------------------
 # State: single flock'd file, key/value lines, versioned. Loaded into
@@ -394,14 +534,18 @@ acquire_run_lock() {
 	flock -n 7
 }
 
+# The first "<key>: " line's value, else the default. A shell read loop,
+# not grep: load_state_fresh asks for every key, and `status` loads twice.
 get_key() {
 	k="$1"; def="$2"
 	if [ -f "$STATE_FILE" ]; then
-		line="$(grep -m1 "^${k}: " "$STATE_FILE" 2>/dev/null)"
-		if [ -n "$line" ]; then
-			printf '%s\n' "${line#"${k}": }"
-			return 0
-		fi
+		while IFS= read -r gk_line || [ -n "$gk_line" ]; do
+			case "$gk_line" in
+				"$k: "*)
+					printf '%s\n' "${gk_line#"$k: "}"
+					return 0 ;;
+			esac
+		done 2>/dev/null < "$STATE_FILE"
 	fi
 	printf '%s\n' "$def"
 }
@@ -841,13 +985,27 @@ list_drives() {
 	fi
 	glob="${NAS_DRIVE_GLOB:-ata-*}"
 	found=0
-	for f in "/dev/disk/by-id/"$glob; do
+	for f in "${NAS_BYID_DIR:-/dev/disk/by-id}/"$glob; do
 		case "$f" in *-part*) continue ;; esac
 		[ -e "$f" ] || continue
+		is_ssd "$f" && continue
 		printf '%s\n' "$f"
 		found=1
 	done
 	[ "$found" -eq 1 ]
+}
+
+# A non-rotational device (an SSD: a future SLOG or L2ARC) is not a bay
+# HDD: no long self-tests here, and it is not in the drive count (the
+# same rule as nas-feed-smart). Only a readable "0" excludes.
+is_ssd() {
+	_dev="$(readlink -f "$1" 2>/dev/null)" || return 1
+	_rot=""
+	# 2>/dev/null BEFORE the <: dash opens left to right, and an error
+	# from the open goes to whatever stderr is at that moment.
+	read -r _rot 2>/dev/null < "${NAS_SYS_BLOCK:-/sys/block}/${_dev##*/}/queue/rotational" \
+		|| return 1
+	[ "$_rot" = "0" ]
 }
 
 # ---------------------------------------------------------------------
@@ -1103,7 +1261,7 @@ oldest_long_completion_epoch() {
 long_drive_count_changed() {
 	ldc_now="$1"
 	LDC_CUR=0
-	ldc_cand="$(candidate_anchor_for long "$ldc_now")"
+	candidate_v long "$ldc_now"; ldc_cand=$DH_R
 	[ "$ldc_now" -ge "$ldc_cand" ] && [ "$ldc_now" -le "$((ldc_cand + LONG_LATE_D * DAY))" ] || return 1
 	ldc_drv="$(list_drives || true)"
 	[ -n "$ldc_drv" ] && LDC_CUR="$(printf '%s\n' "$ldc_drv" | grep -c .)"
@@ -1129,9 +1287,9 @@ reconcile_and_compute_owed() {
 	# captures below).
 	WINDOW_START_TS="$now"
 
-	SHORT_CANDIDATE="$(candidate_anchor_for short "$now")"
-	SCRUB_CANDIDATE="$(candidate_anchor_for scrub "$now")"
-	LONG_CANDIDATE="$(candidate_anchor_for long "$now")"
+	candidate_v short "$now"; SHORT_CANDIDATE=$DH_R
+	candidate_v scrub "$now"; SCRUB_CANDIDATE=$DH_R
+	candidate_v long "$now"; LONG_CANDIDATE=$DH_R
 
 	# --- reconcile scrub from zpool history, independent of our own run ---
 	sc_ep="$(last_completed_scrub_epoch)"
@@ -2670,17 +2828,9 @@ cmd_run() {
 }
 
 # First 03:00 local strictly after $1 (nas-maint.timer's OnCalendar;
-# nas-export next_0300 uses the same rule). Built from $1 alone: a
-# relative `date -d "today ..."` would read the wall clock. Offset first:
-# GNU date misreads a trailing "+1 day".
-next_window_epoch() {
-	nwe_day="$(date -d "@$1" +%Y-%m-%d)"
-	nwe_t="$(date -d "$nwe_day 03:00:00" +%s)"
-	if [ "$nwe_t" -le "$1" ]; then
-		nwe_t="$(date -d "1 day $nwe_day 03:00:00" +%s)"
-	fi
-	echo "$nwe_t"
-}
+# nas-export next_0300 uses the same rule), built from $1 alone, never
+# the wall clock: next_window_v.
+next_window_epoch() { next_window_v "$1"; echo "$DH_R"; }
 
 # print_owed <label>: one status line from the last
 # reconcile_and_compute_owed.
@@ -2719,7 +2869,7 @@ cmd_status() {
 		return 0
 	fi
 	for t in short scrub long; do
-		nd="$(next_due_for "$t" "$now")"
+		next_due_v "$t" "$now"; nd=$DH_R
 		susp="$(task_suspend "$t")"
 		disp="$(task_disp "$t")"
 		line="$t: next due $(fmt_date "$nd")"
@@ -2742,7 +2892,8 @@ cmd_status() {
 	# (Saturday: Sunday's short). The GUI's queue buttons read the first,
 	# its run-now buttons the second (nas-remote-request guard_owed).
 	RECONCILE_READONLY=1
-	reconcile_and_compute_owed "$(next_window_epoch "$now")"
+	next_window_v "$now"
+	reconcile_and_compute_owed "$DH_R"
 	print_owed "owed tonight"
 	# Read-only reconcile still credits anchors in memory: reload, so the
 	# second answer starts from the stored state, not the first's.

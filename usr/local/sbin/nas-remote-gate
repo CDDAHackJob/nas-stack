@@ -6,7 +6,8 @@ session. It reads SSH_ORIGINAL_COMMAND and accepts exactly one allowlisted
 word: no shell, no arguments, nothing over 32 bytes.
 
     get-all          export.json, panel.png, last-action.json, each as
-                     "<name> <length>\\n" followed by that many bytes
+                     "<name> <length>\\n" followed by that many bytes,
+                     then a `clock` frame (this box's epoch)
     get-export       export.json
     get-panel        panel.png
     get-last-action  last-action.json
@@ -23,6 +24,12 @@ only add to counters in the same state file; nas-remote-summary (root)
 writes them to the audit log once a minute. Never the received bytes.
 `watch` starts, cap ends and slot refusals go to a separate `streams` map
 in that file, which the summary writes as its own line.
+
+Every get-* word, and a `watch` stream once per DEMAND_TOUCH gate
+seconds, records GUI demand in /run/nas-demand/remote (demand.py), so the
+fast export runs while a remote GUI is open. A failed record adds one
+`demand` count to the `faults` map once per session and is otherwise
+ignored.
 """
 
 import fcntl
@@ -52,6 +59,8 @@ ALLOWLIST = "/opt/nas-gui/export-allowlist"
 WATCH_SLOTS = ("watch-slot.1", "watch-slot.2")   # at most 2 streams at once
 WATCH_CAP = 900         # gate seconds; the helper reopens on demand
 WATCH_KEEPALIVE = 10    # gate seconds with nothing sent: a clock frame
+DEMAND = "/run/nas-demand/remote"
+DEMAND_TOUCH = 10       # gate seconds between a stream's demand records
 BUTTONS = ("scrub-queue", "short-queue", "scrub-now", "short-now", "backup-now")
 
 
@@ -169,16 +178,46 @@ def gate_second():
     return 1.0
 
 
-def load_allowlist_module():
-    """allowlist.py by explicit path from this script's real path
+def load_module(name):
+    """A shared module by explicit path from this script's real path
     (../lib/nas-stack/): `python3 -I` ignores the script's directory."""
     here = os.path.dirname(os.path.realpath(__file__))
-    path = os.path.join(here, "..", "lib", "nas-stack", "allowlist.py")
-    spec = importlib.util.spec_from_file_location("nas_stack_allowlist", path)
+    path = os.path.join(here, "..", "lib", "nas-stack", name + ".py")
+    spec = importlib.util.spec_from_file_location("nas_stack_" + name, path)
     mod = importlib.util.module_from_spec(spec)
     sys.dont_write_bytecode = True      # no __pycache__ beside the module
     spec.loader.exec_module(mod)
     return mod
+
+
+def load_allowlist_module():
+    return load_module("allowlist")
+
+
+def demand_fault(msg):
+    with_state(lambda s: stream_count_in(s, "faults", "demand"))
+
+
+def stream_count_in(state, key, event):
+    c = state.get(key)
+    if not isinstance(c, dict):
+        c = state[key] = {}
+    c[event] = int(c.get(event, 0)) + 1
+
+
+_recorder = None
+
+
+def demand():
+    """Record GUI demand (see the module docstring). In a test,
+    NAS_GATE_TEST_TOUCHLOG names a file that gets one line per call."""
+    global _recorder
+    if _recorder is None:
+        _recorder = load_module("demand").Recorder(p(DEMAND), demand_fault)
+    if TEST_ROOT and os.environ.get("NAS_GATE_TEST_TOUCHLOG"):
+        with open(os.environ["NAS_GATE_TEST_TOUCHLOG"], "a", encoding="ascii") as f:
+            f.write("touch\n")
+    _recorder()
 
 
 def read_live():
@@ -246,6 +285,8 @@ def watch():
         return seq_of(rec)
 
     try:
+        demand()
+        last_demand = start
         seen = {}
         for name in names:
             seen[name] = mtime(name)
@@ -258,6 +299,9 @@ def watch():
             if (now - start) / second >= WATCH_CAP:
                 with_state(lambda s: stream_count(s, "cap"))
                 return 0
+            if (now - last_demand) / second >= DEMAND_TOUCH:
+                demand()
+                last_demand = now
             sent = False
             for name in names:
                 m = mtime(name)
@@ -288,11 +332,13 @@ def main():
     if word is None or len(word.encode("utf-8", "replace")) > MAX_WORD:
         return refuse("oversize" if word is not None else "unknown")
     if word == "get-all":
+        demand()
         for name in ("export.json", "panel.png", "last-action.json"):
-            data = read_export(name)
-            out(("%s %d\n" % (name, len(data))).encode() + data)
+            frame(name, read_export(name))
+        frame("clock", b"%.3f" % time.time())
         return 0
     if word in FILES:
+        demand()
         out(read_export(FILES[word]))
         return 0
     if word == "watch":

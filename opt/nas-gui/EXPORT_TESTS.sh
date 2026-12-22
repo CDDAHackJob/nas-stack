@@ -74,11 +74,16 @@ def setup():
     return r
 
 
-def run(r, job, now=NOW, extra=None):
+def run(r, job, now=NOW, extra=None, always=True):
+    """One job. A fast run gets --always unless always=False: most checks
+    test what a run writes, not whether the demand gate lets it run."""
     e = dict(os.environ, NAS_EXPORT_TEST_ROOT=r, NAS_EXPORT_NOW=str(now))
     if extra:
         e.update(extra)
-    return subprocess.run([sys.executable, "-I", SCRIPT, job], env=e, timeout=60,
+    argv = [sys.executable, "-I", SCRIPT, job]
+    if job == "fast" and always:
+        argv.append("--always")
+    return subprocess.run(argv, env=e, timeout=60,
                           stderr=subprocess.DEVNULL).returncode
 
 
@@ -286,6 +291,34 @@ un = {x["msg"]: x["unacked"] for x in d["events"]["lines"]}
 ok(un == {"only-live": True, "in-both": False, "only-archive": False, "only-gz": False}, "acked marks: %s" % un)
 shutil.rmtree(r)
 
+# ---- events: a corrupt rotated .gz is skipped, not fatal
+r = setup()
+put(r, SL + "/health-events.archive", "")
+put(r, SL + "/health-events.log", "%d.1\t3\tsmart\tonly-live\n" % (NOW - 100))
+with open(os.path.join(r, SL, "health-events.log.2.gz"), "wb") as f:
+    f.write(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03" + b"\xff" * 64)
+rc_slow, rc_fast = run(r, "slow"), run(r, "fast")
+ok(rc_slow == 0 and rc_fast == 0, "corrupt .gz: both jobs exit 0 (%s, %s)" % (rc_slow, rc_fast))
+try:
+    d = json.load(open(os.path.join(r, SL, "export/export.json")))
+except OSError:
+    d = {}
+ok([x["msg"] for x in d.get("events", {}).get("lines", [])] == ["only-live"]
+   and d["sources"]["events"]["ok"],
+   "corrupt .gz: events from the readable files, source ok")
+shutil.rmtree(r)
+
+# ---- a failed slow-job poll read shows on the Drives source, not hidden
+r = setup()
+os.rename(os.path.join(r, "run/nas-conky/poll.json"), os.path.join(r, "poll.json.away"))
+run(r, "slow")
+os.rename(os.path.join(r, "poll.json.away"), os.path.join(r, "run/nas-conky/poll.json"))
+run(r, "fast")
+d = json.load(open(os.path.join(r, SL, "export/export.json")))
+ok(d["sources"].get("drives_poll", {}).get("ok") is False and d["sources"]["poll"]["ok"] is True,
+   "slow poll failed, fast ok: drives_poll false, poll true (%s)" % d["sources"].get("drives_poll"))
+shutil.rmtree(r)
+
 # ---- buttons: preview codes pass the enum; next press time
 r = setup()
 put(r, "var/lib/nas-remote/last-accepted", "%d\n" % (NOW - 3600))
@@ -337,6 +370,98 @@ d = both(r)
 SCRIPT = real
 ok("written" not in d, "a planted allowlist.py beside the script is the one loaded: %s" % sorted(d)[:3])
 ok("written" in both(r), "the real one exports again")
+shutil.rmtree(r)
+shutil.rmtree(t)
+
+# ---- demand gate: a fast run without --always runs its sources only when
+# a GUI touched a `seen` within 180 s or export.json is FLOOR (900 s) old;
+# it removes both wake files first, lock held or not
+DEM = "run/nas-demand"
+
+
+def demand_root():
+    """A root with both demand dirs and a full export written at NOW."""
+    r = setup()
+    for c in ("web", "remote"):
+        os.makedirs(os.path.join(r, DEM, c))
+    run(r, "slow")
+    run(r, "fast")
+    return r
+
+
+def mark(r, c, name, at):
+    path = os.path.join(r, DEM, c, name)
+    open(path, "w").close()
+    os.utime(path, (at, at))
+
+
+def gated(r, now, script=None):
+    """(sources ran, export.json changed) for one fast run without --always."""
+    global SCRIPT
+    ex = os.path.join(r, SL, "export/export.json")
+    before = open(ex, "rb").read() if os.path.exists(ex) else None
+    n = len(argv(r))
+    real = SCRIPT
+    SCRIPT = script or real
+    try:
+        rc = run(r, "fast", now, always=False)
+    finally:
+        SCRIPT = real
+    after = open(ex, "rb").read() if os.path.exists(ex) else None
+    return rc == 0 and len(argv(r)) > n, before != after
+
+
+r = demand_root()
+ok(gated(r, NOW + 60) == (False, False), "no seen, export 60 s old: skipped, export.json untouched")
+mark(r, "web", "seen", NOW + 60)
+ok(gated(r, NOW + 120) == (True, True), "web seen 60 s old: runs")
+mark(r, "web", "seen", NOW - 80)
+ok(gated(r, NOW + 300)[0] is False, "web seen 200 s old, export 180 s old: skipped")
+mark(r, "remote", "seen", NOW + 270)
+ok(gated(r, NOW + 300)[0] is True, "remote seen 30 s old: runs")
+shutil.rmtree(r)
+
+r = demand_root()
+ok(gated(r, NOW + 900)[0] is True, "no seen, export at FLOOR: runs")
+shutil.rmtree(r)
+r = demand_root()
+ok(gated(r, NOW + 899)[0] is False, "no seen, export 1 s under FLOOR: skipped")
+os.remove(os.path.join(r, SL, "export/export.json"))
+ok(gated(r, NOW + 899)[0] is True, "no export.json: runs")
+shutil.rmtree(r)
+
+r = demand_root()
+n = len(argv(r))
+ok(run(r, "fast", NOW + 60) == 0 and len(argv(r)) > n, "--always: runs with no demand")
+for c in ("web", "remote"):
+    mark(r, c, "wake", NOW)
+gated(r, NOW + 70)
+ok(not any(os.path.exists(os.path.join(r, DEM, c, "wake")) for c in ("web", "remote")),
+   "wake files removed by a skipped run")
+for c in ("web", "remote"):
+    mark(r, c, "wake", NOW)
+mark(r, "web", "seen", NOW + 80)
+lk = open(os.path.join(r, SL, "export-cache/fast.lock"), "a")
+fcntl.flock(lk, fcntl.LOCK_EX)
+ok(gated(r, NOW + 80)[0] is False and not any(
+    os.path.exists(os.path.join(r, DEM, c, "wake")) for c in ("web", "remote")),
+   "lock held: no run, wake files still removed")
+lk.close()
+ok(gated(r, NOW + 80)[0] is True, "control: lock free, the same demand runs")
+shutil.rmtree(r)
+
+# control: FLOOR raised, the floor run no longer happens
+t = tempfile.mkdtemp(prefix="export-copy.")
+os.makedirs(os.path.join(t, "usr/local/bin"))
+os.symlink(os.path.join(os.path.dirname(os.path.realpath(SCRIPT)), "..", "lib"),
+           os.path.join(t, "usr/local/lib"))
+src = open(SCRIPT).read()
+anchor = "FLOOR = 900 "
+ok(src.count(anchor) == 1, "FLOOR anchor")
+open(os.path.join(t, "usr/local/bin/nas-export"), "w").write(src.replace(anchor, "FLOOR = 10 ** 9 "))
+r = demand_root()
+ok(gated(r, NOW + 900, os.path.join(t, "usr/local/bin/nas-export"))[0] is False,
+   "control: FLOOR raised, no floor run")
 shutil.rmtree(r)
 shutil.rmtree(t)
 

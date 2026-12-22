@@ -1,6 +1,10 @@
 /**
  * panel-link_protocol.h
  *
+ * Modified by HackJob, 2026-12-22, from JT365/beada branch ub-6.11.0
+ * (commit 9e4d98f1e88c): the prototype of the removed fillPLReset is gone.
+ * See README.provenance.
+ *
  * panel-Link Protocol Implement
  *  - Weidong Zhou
  *
@@ -32,9 +36,6 @@ extern "C"
 
     int fillPLEnd(unsigned char * data,
                                    unsigned int * len);
-
-    int fillPLReset(unsigned char * data,
-                                      unsigned int * len);
 
 #ifdef __cplusplus
 }  // extern C

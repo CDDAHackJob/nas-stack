@@ -5,10 +5,16 @@ Runs as the system user nas-web inside nas-web.service's sandbox. Serves
 the static GUI bundle (/opt/nas-gui/www, no token), and with the
 X-Nas-Token header:
 
-    GET  /api/snapshot         {"export": ..., "last_action": ..., "panel": base64}
+    GET  /api/snapshot         {"export": ..., "last_action": ...,
+                                "panel": base64, "served_at": <epoch>}
     GET  /api/live             {"record": <live record>, "age": <seconds>}
                                or 503 {"state": "no data"}
     POST /api/press/<button>   queue a press: {"reply": "queued"|"busy"}
+
+Both GETs record GUI demand in /run/nas-demand/web (demand.py), so the
+fast export runs while the GUI is open; a failed record is logged once
+and never fails the request. served_at is this box's clock, so the GUI
+can tell how old export.json is.
 
 /api/live reads poll.lua's /run/nas-live/live.json (one small tmpfs file,
 written every conky tick), passes it through the allowlist's `live`
@@ -40,6 +46,7 @@ LIVE = "/run/nas-live/live.json"
 ALLOWLIST = "/opt/nas-gui/export-allowlist"
 SPOOL = "/run/nas-spool/web"
 SPOOL_TMP = "/run/nas-spool/web-tmp"
+DEMAND = "/run/nas-demand/web"
 BUTTONS = ("scrub-queue", "short-queue", "scrub-now", "short-now", "backup-now")
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
           "/index.html": ("index.html", "text/html; charset=utf-8"),
@@ -98,7 +105,8 @@ def snapshot():
             return None
     png = read_export("panel.png")
     return {"export": js("export.json"), "last_action": js("last-action.json"),
-            "panel": base64.b64encode(png).decode("ascii") if png else None}
+            "panel": base64.b64encode(png).decode("ascii") if png else None,
+            "served_at": round(time.time(), 3)}
 
 
 def load_module(name):
@@ -115,6 +123,7 @@ def load_module(name):
 
 
 ALLOW = load_module("allowlist")
+DEMAND_MOD = load_module("demand")
 
 
 def live():
@@ -189,6 +198,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/live":
             if not self.token_ok():
                 return self.reply(403, b"bad token\n")
+            self.server.demand()
             r = live()
             if r is None:
                 return self.reply(503, b'{"state":"no data"}', "application/json")
@@ -197,6 +207,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/snapshot":
             if not self.token_ok():
                 return self.reply(403, b"bad token\n")
+            self.server.demand()
             return self.reply(200, json.dumps(snapshot()).encode(), "application/json")
         return self.reply(404, b"not found\n")
 
@@ -226,6 +237,8 @@ def main():
     port = int(os.environ.get("NAS_WEB_PORT") or conf_value("NAS_WEB_PORT"))
     srv = HTTPServer(("127.0.0.1", port), Handler)
     srv.secret = load_secret()
+    srv.demand = DEMAND_MOD.Recorder(
+        p(DEMAND), lambda m: print("nas-web: " + m, file=sys.stderr, flush=True))
     srv.serve_forever()
 
 

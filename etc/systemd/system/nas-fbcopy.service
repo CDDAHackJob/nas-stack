@@ -1,6 +1,6 @@
 [Unit]
-Description=Copy the Xvfb framebuffer to the USB status panel (/dev/fb1)
-Documentation=file:///usr/src/beadadrm-1.0/README.provenance
+Description=Copy the Xvfb framebuffer to the USB status panel's fbdev
+Documentation=file:///usr/src/beadadrm-1.1/README.provenance
 Requires=nas-xvfb.service
 After=nas-xvfb.service
 # Backstop only -- see [Service] Restart= comment. StartLimit* lives in [Unit],

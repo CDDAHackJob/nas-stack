@@ -1,0 +1,16 @@
+[Unit]
+Description=Run the GUI fast export when a GUI opens
+# nas-web and nas-remote-gate create a wake file when a request finds the
+# GUI idle (lib/nas-stack/demand.py). nas-export fast removes both wake
+# files before it takes its lock, so a wake that meets a running export
+# cannot re-trigger this unit in a loop. The dirs come from tmpfiles
+# (nas-gui.conf).
+After=systemd-tmpfiles-setup.service
+
+[Path]
+PathExists=/run/nas-demand/web/wake
+PathExists=/run/nas-demand/remote/wake
+Unit=nas-export-fast.service
+
+[Install]
+WantedBy=paths.target

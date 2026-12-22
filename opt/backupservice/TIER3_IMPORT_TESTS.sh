@@ -17,7 +17,9 @@
 # copy without the BUG-058 findmnt guard fails T5, T5b, T7 and T7b; a
 # copy that imports even with NAS_TIER3_DEVICE set fails T8; a copy
 # that always prints the rescue-boot hint fails T4e; a run whose
-# boot-disk lookup fails (an lsblk fake printing nothing) fails T3e.
+# boot-disk lookup fails (an lsblk fake printing nothing) fails T3e; a
+# copy without the pool-health refusal and line (sweep-2 E7) fails
+# T9SUSPENDED, T9FAULTED, T9c, T10 and T10b.
 set -u
 # Repo-relative default: the tree mirrors the install paths, so this finds
 # the checkout's script, or /usr/local/bin's once installed.
@@ -35,14 +37,24 @@ LINK=$R/dev/disk/by-label/$POOL_NAME
 cat > "$R/bin/zpool" <<'EOF'
 #!/bin/sh
 echo "$*" >> "$T3R/zpool.log"
+# A pool lists when Z_LIST=yes or after a successful import here. Its
+# health (`-o health`) is Z_HEALTH; Z_HEALTH=fail makes that query fail.
 case "$1" in
 	list)
-		[ "$Z_LIST" = yes ] && { echo portableT3scratch; exit 0; }
-		echo "cannot open 'portableT3scratch': no such pool" >&2; exit 1 ;;
+		if [ "$Z_LIST" != yes ] && [ ! -f "$T3R/imported" ]; then
+			echo "cannot open 'portableT3scratch': no such pool" >&2; exit 1
+		fi
+		case "$*" in
+			*health*)
+				[ "$Z_HEALTH" = fail ] && exit 1
+				echo "$Z_HEALTH" ;;
+			*) echo portableT3scratch ;;
+		esac
+		exit 0 ;;
 	import)
 		case "$Z_IMPORT" in
-			ok) exit 0 ;;
-			mountfail) echo "Import was successful, but unable to mount some datasets" >&2; exit 0 ;;
+			ok) : > "$T3R/imported"; exit 0 ;;
+			mountfail) : > "$T3R/imported"; echo "Import was successful, but unable to mount some datasets" >&2; exit 0 ;;
 			foreign) echo "cannot import 'portableT3scratch': pool was previously in use from another system." >&2 ;;
 			*) echo "cannot import 'portableT3scratch': I/O error" >&2 ;;
 		esac
@@ -118,8 +130,9 @@ check() {
   else FAIL=$((FAIL+1)); printf '  %-4s FAIL  %s\n        expected: %s\n        actual:   %s\n' "$1" "$4" "$2" "$3"; fi
 }
 reset() {
-	rm -f "$R"/*.log "$R/out" "$R/rc"; rm -rf "$R/mnt/current"
-	export Z_LIST=no Z_IMPORT=ok F_MOUNTED=yes Z_STATUS_PATH=$R/dev/sdz3
+	rm -f "$R"/*.log "$R/out" "$R/rc" "$R/imported"; rm -rf "$R/mnt/current"
+	export Z_LIST=no Z_IMPORT=ok F_MOUNTED=yes Z_STATUS_PATH=$R/dev/sdz3 \
+		Z_HEALTH=ONLINE
 	ln -sfn "$R/dev/sdz3" "$LINK"
 }
 run() { sh "$SCRIPT" "$@" > "$R/out" 2>&1; echo $? > "$R/rc"; }
@@ -188,6 +201,26 @@ check T7b 0 "$(cnt '^send' "$R/zfs.log")" "no zfs send"
 reset; NAS_TIER3_DEVICE=$R/dev/sdq run tier3-health
 check T8 0 "$(n_import)" "override: no import call"
 check T8b "-d sntasmedia -a $R/dev/sdq" "$(head -1 "$R/smartctl.log" 2>/dev/null)" "override device used"
+check T8c 0 "$(has 'pool health:')" "override, pool not imported: no health line"
+check T8d 1 "$(cnt '' "$R/smartctl.log")" "and SMART still runs"
+
+# ---------- T9: tier3-sync runs only on an ONLINE pool ----------
+for h in SUSPENDED FAULTED; do
+	reset; Z_LIST=yes; Z_HEALTH=$h; run tier3-sync
+	check "T9$h" "1 1 1 0" \
+		"$(cat "$R/rc") $(has "the tier-3 pool is $h") $(has "zpool clear $POOL_NAME") $(cnt '^send' "$R/zfs.log")" \
+		"$h: refused (exit 1), says so, names the pool, no send"
+done
+reset; Z_LIST=yes; Z_HEALTH=fail; run tier3-sync
+check T9c "1 1" "$(cat "$R/rc") $(has 'the tier-3 pool is UNKNOWN')" "no health answer: refused as UNKNOWN"
+reset; Z_LIST=yes; run tier3-sync
+check T9d "0 1" "$(cat "$R/rc") $(cnt '^send' "$R/zfs.log")" "ONLINE: the sync runs"
+
+# ---------- T10: tier3-health shows the health, never gates on it ----------
+reset; Z_LIST=yes; Z_HEALTH=SUSPENDED; run tier3-health
+check T10 "1 1" "$(has 'pool health: SUSPENDED') $(cnt '' "$R/smartctl.log")" "SUSPENDED: line shown, SMART still runs"
+reset; Z_LIST=yes; NAS_TIER3_DEVICE=$R/dev/sdq run tier3-health
+check T10b 1 "$(has 'pool health: ONLINE')" "override, pool listed: line shown"
 
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

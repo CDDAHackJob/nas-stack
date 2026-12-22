@@ -8,7 +8,8 @@ Description=NAS vault maintenance (short weekly / scrub monthly / long quarterly
 # the boot transaction and ordering After= it orders against nothing.
 # Even when active it orders against timesyncd STARTING, never against
 # the clock being CORRECT; only systemd-time-wait-sync blocks for actual
-# synchronization. The real guard is step 0's NTPSynchronized check.
+# synchronization. The real guard is step 0's clock check (synchronized
+# at least once since boot; nas-maint clock_synced).
 After=time-sync.target zfs-import.target
 Wants=zfs-import.target
 

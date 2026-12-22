@@ -7,11 +7,13 @@
 # the run owed, and the backup's own run lock is held by the harness, so a
 # run that gets past the clock step stops at "another run already in
 # progress" -- proof it passed the clock without ever reaching a capture.
-# Every command a capture would run (rsync, zfs, age, sgdisk, sanoid,
-# zpool) is one shim that only records its call in $R/forbidden and fails,
-# and the dataset and site paths are in $R, so even a copy whose lock
-# logic is broken cannot touch vault, /recovery or /var/lib/nas-*. B7
-# proves the shim is reached once the guards are passed.
+# Every command a capture would run (findmnt, rsync, zfs, age, sgdisk,
+# sanoid, zpool) is one shim that only records its call in $R/forbidden
+# and fails, and the dataset and site paths are in $R, so even a copy
+# whose lock logic is broken cannot touch vault, /recovery or
+# /var/lib/nas-*. B7 proves the shim is reached once the guards are
+# passed: the capture's first external call, the boot-disk lookup's
+# findmnt, is a shim hit.
 # What this cannot prove: a real boot ahead of timesyncd.
 #
 # SCRIPT=<path> runs the suite against another copy (the pre-fix backup is
@@ -41,12 +43,13 @@ mkdir -p "$R/site" "$R/ds"
 # A valid site login from the start, so a copy whose lock logic is broken
 # would walk into the capture and hit the shim -- which is what B6 counts.
 echo testadmin > "$R/site/admin-user"
-export NAS_TIMEDATECTL=$R/bin/timedatectl NAS_BACKUP_STATE_DIR=$R/state \
+export NAS_TIMEDATECTL=$R/bin/timedatectl NAS_TIMESYNC_FILE=$R/no-timesync-file NAS_BACKUP_STATE_DIR=$R/state \
   NAS_MAINT_RUN_LOCK=$R/maint/.run.lock NAS_RECOVERY_DIR=$R/recovery \
   NAS_EVENTS_LOG=$R/conky/health-events.log NAS_BACKUP_LAST_FILE=$R/conky/backup-last \
   NAS_CLOCK_POLL=1 CLOCK_COUNT=$R/count \
   NAS_RSYNC=$R/bin/forbidden NAS_ZFS=$R/bin/forbidden NAS_AGE=$R/bin/forbidden \
   NAS_SGDISK=$R/bin/forbidden NAS_SANOID=$R/bin/forbidden NAS_ZPOOL=$R/bin/forbidden \
+  NAS_FINDMNT=$R/bin/forbidden \
   NAS_BACKUP_DS=$R/ds NAS_SITE=$R/site FORBIDDEN_LOG=$R/forbidden.log
 
 check() {

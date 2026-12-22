@@ -211,7 +211,16 @@ def guard_clock(button, now):
             raise Refuse("backup-window")
 
 
+TIMESYNC = "/run/systemd/timesync/synchronized"
+
+
 def guard_ntp(ctx):
+    """The clock rule nas-maint and nas-backup apply: synchronized at
+    least once since boot (timesyncd's file), else NTPSynchronized now.
+    The file is tested first, so the every-minute preview does not run
+    timedatectl (which bus-activates timedated)."""
+    if os.path.exists(p(TIMESYNC)):
+        return
     if ctx.get("ntp", "ntp") != "yes\n":
         raise Refuse("ntp")
 
@@ -489,7 +498,7 @@ def write_atomic(path, text, mode):
     os.rename(tmp, path)
 
 
-def last_action(record, now, button, code=None):
+def last_action(record, now, button, code=None, failed=False):
     try:
         with open(p(LAST_ACTION), encoding="utf-8") as f:
             cur = json.load(f)
@@ -501,6 +510,8 @@ def last_action(record, now, button, code=None):
     rec = {"button": button, "time": now}
     if code:
         rec["code"] = code
+    if failed:
+        rec["failed"] = True
     out[record] = rec
     write_atomic(p(LAST_ACTION), json.dumps(out), 0o644)
 
@@ -533,19 +544,26 @@ def hand_off(button, spool, now):
     unit = "remote-press-%s-%d" % (button, now)
     cmd = ["/usr/bin/systemd-run", "--no-block", "--quiet", "--unit=" + unit,
            "--description=GUI button " + button, "--"] + argv
-    if TEST_ROOT:
-        with open(TEST_ROOT + "/argv.log", "a", encoding="utf-8") as f:
-            f.write(json.dumps(cmd) + "\n")
-        ok = not os.path.exists(TEST_ROOT + "/cmd/systemd-run.fail")
-    else:
-        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=TIMEOUT)
-        ok = r.returncode == 0
+    # A start that fails, times out or cannot be run is recorded as
+    # failed (audit line and last-action), never as a clean hand-off.
+    try:
+        if TEST_ROOT:
+            with open(TEST_ROOT + "/argv.log", "a", encoding="utf-8") as f:
+                f.write(json.dumps(cmd) + "\n")
+            if os.path.exists(TEST_ROOT + "/cmd/systemd-run.timeout"):
+                raise subprocess.TimeoutExpired(cmd, TIMEOUT)
+            ok = not os.path.exists(TEST_ROOT + "/cmd/systemd-run.fail")
+        else:
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=TIMEOUT)
+            ok = r.returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        ok = False
     if not ok:
         log("systemd-run failed for %s" % button)
     audit("handed off %s: %s (spool %s)%s" % (
         button, AUDIT_TEXT[button], spool, "" if ok else " -- start FAILED"))
-    last_action("handed_off", now, button)
+    last_action("handed_off", now, button, failed=not ok)
 
 
 def handle(button, spool):

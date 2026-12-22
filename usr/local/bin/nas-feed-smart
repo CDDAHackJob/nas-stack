@@ -34,8 +34,9 @@
 #      when the gate itself can't be run/parsed for some drive (can't tell
 #      power mode -- genuinely unknown, not "parked").
 #   6) active level published the same cycle as the heartbeat.
-#   7) run as root; runtime NTPSynchronized gate (After=time-sync.target is
-#      inert on this box -- see clock-gate block 0a below); logrotate
+#   7) run as root; runtime clock gate, synced once since boot
+#      (After=time-sync.target is inert on this box -- see clock-gate
+#      block 0a below); logrotate
 #      already covers the shared health-events.log (no new stanza needed).
 #
 # Severity rubric (this feeder's slice, SMART_FEEDER_TESTS.md):
@@ -150,7 +151,11 @@ append_health_line() {
 # real guard against stamping a pre-NTP epoch into health-events.log, the
 # heartbeat, and the dskchk_ts derivations. Declining withholds everything,
 # which is the correct "not trustworthy yet" boot-window behavior.
-if [ "$(timeout 10 timedatectl show -p NTPSynchronized --value 2>/dev/null)" != "yes" ]; then
+# Trusted = synchronized at least once since boot, as nas-feed-zpool's
+# gate (TIMESYNC_FILE first, then NTPSynchronized).
+TIMESYNC_FILE="${NAS_TIMESYNC_FILE:-/run/systemd/timesync/synchronized}"
+if [ ! -e "$TIMESYNC_FILE" ] \
+	&& [ "$(timeout 10 timedatectl show -p NTPSynchronized --value 2>/dev/null)" != "yes" ]; then
 	echo "nas-feed-smart: declined, clock not NTP-synchronized" >&2
 	exit 0
 fi
@@ -174,13 +179,28 @@ list_drives() {
 		return 0
 	fi
 	found=0
-	for f in /dev/disk/by-id/ata-*; do
+	for f in "$BYID_DIR"/ata-*; do
 		case "$f" in *-part*) continue ;; esac
 		[ -e "$f" ] || continue
+		is_ssd "$f" && continue
 		printf '%s\n' "$f"
 		found=1
 	done
 	[ "$found" -eq 1 ]
+}
+
+# A non-rotational device (an SSD, e.g. a future SLOG or L2ARC) is not a
+# bay HDD: its temperature must not drive the bay fans, and it is not in
+# the drive count. Only a readable "0" excludes; an unreadable flag keeps
+# the drive, since monitoring errs toward inclusion.
+BYID_DIR="${NAS_BYID_DIR:-/dev/disk/by-id}"
+SYS_BLOCK="${NAS_SYS_BLOCK:-/sys/block}"
+is_ssd() {
+	_dev="$(readlink -f "$1" 2>/dev/null)" || return 1
+	_rot=""
+	# 2>/dev/null BEFORE the <: dash opens left to right.
+	read -r _rot 2>/dev/null < "$SYS_BLOCK/${_dev##*/}/queue/rotational" || return 1
+	[ "$_rot" = "0" ]
 }
 
 # --- 0b. Expected-drive-COUNT assertion (MAINTENANCE_SPEC.md checklist #2-5).
@@ -221,6 +241,9 @@ check_drive_count() {
 	fi
 	case "$baseline" in ''|*[!0-9]*) baseline="" ;; esac
 	case "$last_reported" in ''|*[!0-9]*) last_reported="" ;; esac
+	# A baseline with no usable last_reported reads as "last reported the
+	# baseline": a mismatch then fires once, never compares against "".
+	[ -n "$baseline" ] && [ -z "$last_reported" ] && last_reported="$baseline"
 
 	if [ -z "$baseline" ]; then
 		# First run ever (or a corrupt/unparseable file -- treated the same
@@ -266,9 +289,10 @@ check_drive_count() {
 # meaning, and the published state file keeps columns 1-6 exactly where
 # nas-fanctl ($6) and nas-maint ($5) expect them.
 #
-# temp is the drive temperature in whole degrees C, or "-" if this drive
-# publishes no temperature attribute. It is APPENDED last so every existing
-# positional read ($2-$8 in the DECISIONS pass) keeps its meaning. Consumed by
+# temp is the drive temperature in whole degrees C, or "?" if this awake
+# drive publishes no temperature attribute ("-" is kept for parked). It
+# is APPENDED last so every existing positional read ($2-$8 in the
+# DECISIONS pass) keeps its meaning. Consumed by
 # nas-fanctl via the state file's column 6 (FAN_CONTROL_PLAN.md artifact 1).
 #
 # st_sig is the normalised newest self-test-log signature ("-" if no
@@ -424,7 +448,7 @@ classify_drive() {
 			hnum = (health == "FAILED") ? 3 : 0
 			raw = hnum ":" realloc ":" pending ":" uncorr ":" ruc
 			msg = ent " health " health " realloc " realloc " pending " pending " uncorr " uncorr " ruc " ruc
-			temp = (t_cel != "") ? t_cel : ((t_air != "") ? t_air : "-")
+			temp = (t_cel != "") ? t_cel : ((t_air != "") ? t_air : "?")
 			printf "CUR\t%s\t%d\t%s\t%s\t%s\t%d\t%d\t%s\n", ent, sev, raw, msg, st_sig, st_ext, st_fail, temp
 		}
 	'
@@ -631,11 +655,11 @@ function load_prev(file,    pline, n, pf0, nsub, a) {
 	if (mode == "CUR") {
 		entity = $2; base_sev = $3 + 0; raw = $4; msg = $5
 		st_sig = $6; st_ext = $7 + 0; st_fail = $8 + 0
-		# Fresh read this cycle: publish the temperature as-is. "-" here means
-		# the drive reports no temperature attribute at all, NOT that it is
-		# parked -- a parked drive never reaches this branch (it is SKIP).
-		# Both cases are excluded from the fanctl max, correct for both.
-		temp = ($9 == "") ? "-" : $9
+		# Fresh read this cycle: publish the temperature as-is. "?" means the
+		# AWAKE drive reports no temperature attribute: unknown, not cool,
+		# so nas-fanctl counts it as corrupt and commands maximum. "-" is
+		# only ever parked (the SKIP branch above), which fanctl excludes.
+		temp = ($9 == "") ? "?" : $9
 		split(raw, cf, ":")
 		c_realloc = cf[2] + 0; c_pending = cf[3] + 0; c_uncorr = cf[4] + 0
 		c_ruc = cf[5] + 0

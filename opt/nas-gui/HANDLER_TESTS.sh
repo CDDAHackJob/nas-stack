@@ -209,6 +209,15 @@ case("ntp no", text("cmd/ntp", "no\n"), "ntp")
 case("ntp missing", rm("cmd/ntp"), "ntp")
 case("ntp timeout", timeout("ntp"), "ntp")
 case("ntp no newline", text("cmd/ntp", "yes"), "ntp")
+# synchronized once this boot (timesyncd's file) passes, without timedatectl
+r = setup()
+text("cmd/ntp", "no\n")(r)
+os.makedirs(os.path.join(r, "run/systemd/timesync"))
+text("run/systemd/timesync/synchronized", "")(r)
+ok(preview(r, MON)["scrub-queue"] == "allowed", "ntp no, but synchronized this boot: allowed")
+ok(not any("timedatectl" in a[0] for a in argv_log(r)),
+   "synchronized file present: timedatectl not run: %s" % argv_log(r))
+shutil.rmtree(r)
 case("running sentinel", text("run/nas-maint.running", ""), "in-progress")
 def held(r):
     s = os.stat(os.path.join(r, "var/lib/nas-maint/.run.lock"))
@@ -404,6 +413,21 @@ press(r, "short-queue", MON)
 la = press(r, "backup-now", MON + 60)
 ok(la.get("handed_off", {}).get("button") == "short-queue" and la["refused"]["code"] == "counter",
    "last-action two records: %s" % la)
+shutil.rmtree(r)
+
+# ---- a start that fails or times out is recorded as failed
+for marker in ("systemd-run.fail", "systemd-run.timeout"):
+    r = setup()
+    put(r, "cmd/" + marker, "")
+    la = press(r, "short-queue", MON)
+    aud = open(os.path.join(r, "var/log/nas-remote/audit.log")).read()
+    ok(la.get("handed_off", {}).get("failed") is True and "start FAILED" in aud,
+       "%s: handed_off.failed and audit 'start FAILED' (%s)" % (marker, la))
+    shutil.rmtree(r)
+r = setup()
+la = press(r, "short-queue", MON)
+ok(la.get("handed_off", {}).get("button") == "short-queue" and "failed" not in la["handed_off"],
+   "clean start: no failed flag (%s)" % la)
 shutil.rmtree(r)
 
 print("HANDLER_TESTS: %d passed, %d failed" % (passed, failed))

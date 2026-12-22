@@ -13,6 +13,9 @@
 #
 # SCRIPT=<path> runs the suite against another copy. The pre-BUG-075
 # script is the control: it must FAIL the checks marked (control) below.
+# A copy without sweep-2's E5 (malformed anchor read as corrupt and
+# written back raw) fails every L check but L5; one without E3's outcome
+# report fails B4b.
 set -u
 # The DST cases below use US Pacific transitions; pinning the zone makes
 # them mean the same on any machine (the zone is a test fixture).
@@ -51,17 +54,37 @@ cat > "$R/bin/timedatectl" <<'EOF'
 #!/bin/sh
 echo yes
 EOF
+# start runs the scheduled entrypoint in the foreground and records its
+# exit; show answers what run --force asks: the unit is idle before a
+# start, each start is a new invocation, and Result / ExecMainStatus
+# follow the run's exit.
 cat > "$R/bin/systemctl" <<'EOF'
 #!/bin/sh
-[ "$1" = start ] || exit 1
-# The flag's 1 h expiry compares its mtime with the (fake) clock.
-touch -d "@$FAKE_NOW" "$NAS_BACKUP_STATE_DIR/.force"
-sh "$T" scheduled-run >> "$OUT" 2>&1
-exit 0
+case "$1" in
+	start)
+		# The flag's 1 h expiry compares its mtime with the (fake) clock.
+		touch -d "@$FAKE_NOW" "$NAS_BACKUP_STATE_DIR/.force"
+		n=$(cat "$SC_COUNT" 2>/dev/null || echo 0); echo $((n + 1)) > "$SC_COUNT"
+		sh "$T" scheduled-run >> "$OUT" 2>&1; rc=$?
+		echo "$rc" > "$SC_RC"
+		exit "$rc" ;;
+	show)
+		case "$*" in
+			*ActiveState*) echo inactive ;;
+			*InvocationID*) echo "id$(cat "$SC_COUNT" 2>/dev/null || echo 0)" ;;
+			*Result*) if [ "$(cat "$SC_RC")" = 0 ]; then echo success; else echo exit-code; fi ;;
+			*ExecMainStatus*) cat "$SC_RC" ;;
+		esac
+		exit 0 ;;
+esac
+exit 1
 EOF
+# The run's output already reaches $OUT through the start shim.
+printf '#!/bin/sh\nexit 0\n' > "$R/bin/journalctl"
 chmod +x "$R/bin/"*
-export NAS_DATE=$R/bin/date NAS_TIMEDATECTL=$R/bin/timedatectl \
-  NAS_SYSTEMCTL=$R/bin/systemctl NAS_BACKUP_STATE_DIR=$R/state \
+export NAS_DATE=$R/bin/date NAS_TIMEDATECTL=$R/bin/timedatectl NAS_TIMESYNC_FILE=$R/no-timesync-file \
+  NAS_SYSTEMCTL=$R/bin/systemctl NAS_JOURNALCTL=$R/bin/journalctl \
+  SC_COUNT=$R/sc-count SC_RC=$R/sc-rc NAS_BACKUP_STATE_DIR=$R/state \
   NAS_MAINT_RUN_LOCK=$R/maint/.run.lock NAS_RECOVERY_DIR=$R/recovery \
   NAS_EVENTS_LOG=$R/conky/health-events.log \
   NAS_BACKUP_LAST_FILE=$R/conky/backup-last NAS_CLOCK_POLL=1 \
@@ -110,6 +133,7 @@ force
 check B2 1 "$(ncap)" "forced run captured"
 check B3 "$FRI_DEC18" "$(closed)" "anchor unchanged after an extra backup (control)"
 check B4 1 "$(grep -c 'extra backup, schedule unchanged' "$OUT")" "run reports extra backup"
+check B4b 1 "$(grep -c 'run finished OK' "$OUT")" "and run --force reports the run finished OK"
 at '2026-12-25 03:30'; nightly
 check B5 2 "$(ncap)" "Friday still runs after the extra backup (control)"
 check B6 "$FRI_DEC25" "$(closed)" "Friday closes its own slot"
@@ -216,6 +240,23 @@ state "$FRI_DEC18"
 at '2026-12-25 03:30'; touch "$R/skip-during"; nightly
 check K1 "$FRI_DEC25" "$(closed)" "the skip closed the owed Dec 25 slot"
 check K2 skipped "$(disp)" "the capture's write did not overwrite the operator's skip"
+
+echo "L: a malformed stored anchor is corrupt, not never-seeded (sweep-2 E5)"
+# Sat Dec 26 12:00 is inside the Dec 25 slot's late window.
+for v in abc 12345678901234567890; do
+  state "$v"
+  at '2026-12-26 12:00'
+  check "L1-${#v}" 1 "$(field 'last-closed anchor' | grep -c unreadable)" "'$v': status says unreadable (control)"
+  check "L2-${#v}" yes "$(field owed | cut -d' ' -f1)" "'$v': owed inside the late window (control)"
+  sh "$T" suspend 3d > "$OUT" 2>&1
+  check "L3-${#v}" "$v" "$(closed)" "'$v': suspend writes the raw value back (control)"
+  sh "$T" run > "$OUT" 2>&1
+  check "L4-${#v}" "$v" "$(closed)" "'$v': plain run writes the raw value back (control)"
+done
+rm -f "$R/captures" "$R/state/.force"
+printf 'version=1\nanchor_disposition=seeded\nsuspend_until_ts=0\n' > "$R/state/state"
+at '2026-12-26 12:00'
+check L5 "never no" "$(field 'last-closed anchor' | cut -d' ' -f1) $(field owed)" "absent key: never seeded, nothing owed"
 
 echo
 echo "$PASS passed, $FAIL failed"

@@ -1,8 +1,15 @@
 #!/usr/bin/python3 -I
 """nas-export -- build the GUI's export tree from an allowlist.
 
-    nas-export fast    every 60 s (nas-export-fast.timer)
-    nas-export slow    every 30 min (nas-export-slow.timer)
+    nas-export fast [--always]   every 60 s (nas-export-fast.timer), and
+                                 on a GUI wake (nas-export-wake.path)
+    nas-export slow              every 30 min (nas-export-slow.timer)
+
+The fast job runs only on demand: when a GUI reader touched a `seen`
+marker under DEMAND_DIR within DEMAND_WINDOW, when export.json is older
+than FLOOR, or with --always. Otherwise it exits without running a
+source. It first removes both `wake` markers (before the lock, so a
+wake that meets a running job cannot re-trigger the path unit forever).
 
 The slow job writes its sections to EXPORT_CACHE/slow.json (root 0700, never
 served). The fast job builds its own sections, merges the last slow.json,
@@ -50,6 +57,10 @@ HEALTH_LOG = STATE_DIR + "/health-events.log"
 HEALTH_ARCHIVE = STATE_DIR + "/health-events.archive"
 MAINT_RUNNING = "/run/nas-maint.running"
 LAST_ACCEPTED = "/var/lib/nas-remote/last-accepted"
+DEMAND_DIR = "/run/nas-demand"
+DEMAND_CLIENTS = ("web", "remote")
+DEMAND_WINDOW = 180         # a `seen` this recent means a GUI is open
+FLOOR = 900                 # full run at least this often, GUI or not
 
 FAST_TIMEOUT = 10
 SLOW_TIMEOUT = 60
@@ -309,8 +320,11 @@ def ups_gate():
 
 def events_section():
     """The file set `nas-maint log` reads: archive and live log, each with
-    its rotated generations (gzip past .1), duplicates dropped."""
+    its rotated generations (gzip past .1), duplicates dropped. A rotated
+    generation that cannot be read (including a corrupt .gz: zlib.error
+    is not an OSError) is logged and skipped."""
     import gzip
+    import zlib
     d = os.path.dirname(p(HEALTH_LOG))
     texts = []
     try:
@@ -332,7 +346,7 @@ def events_section():
                 else:
                     with open(full, encoding="utf-8", errors="replace") as f:
                         texts.append(f.read())
-            except (OSError, EOFError):
+            except (OSError, EOFError, zlib.error):
                 log("unreadable generation %s" % n)
     found = False
     for path in (HEALTH_ARCHIVE, HEALTH_LOG):
@@ -597,7 +611,9 @@ def slow_job(now):
     st = Status(p(EXPORT_CACHE) + "/slow-lastgood.json", now)
     src = sources()
     out = {"written": now}
-    poll = guarded(st, "poll", lambda: load_poll(now))
+    # Its own source name: the fast job's "poll" entry is merged over the
+    # slow job's sources, so a shared name hid a failed Drives read.
+    poll = guarded(st, "drives_poll", lambda: load_poll(now))
     if poll:
         out["drives"] = drives_section(st, poll, now)
     else:
@@ -788,12 +804,44 @@ def write_atomic(path, data, mode):
         raise
 
 
+def clear_wakes():
+    """Remove every client's wake marker; a missing one is normal."""
+    for c in DEMAND_CLIENTS:
+        try:
+            os.unlink(p(DEMAND_DIR) + "/" + c + "/wake")
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            log("cannot remove %s/%s/wake: %s" % (DEMAND_DIR, c, e))
+
+
+def demanded(now):
+    """True when a GUI is open (a recent `seen`) or the export is older
+    than FLOOR. An unreadable export.json counts as old."""
+    for c in DEMAND_CLIENTS:
+        try:
+            if now - os.stat(p(DEMAND_DIR) + "/" + c + "/seen").st_mtime \
+                    <= DEMAND_WINDOW:
+                return True
+        except OSError:
+            pass
+    try:
+        with open(p(EXPORT_DIR) + "/export.json", encoding="utf-8") as f:
+            written = int(json.load(f)["written"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return True
+    return now - written >= FLOOR
+
+
 def main():
-    if len(sys.argv) != 2 or sys.argv[1] not in ("fast", "slow"):
-        print("usage: nas-export fast|slow", file=sys.stderr)
+    args = sys.argv[1:]
+    if args not in (["fast"], ["fast", "--always"], ["slow"]):
+        print("usage: nas-export fast [--always] | slow", file=sys.stderr)
         return 2
-    job = sys.argv[1]
+    job = args[0]
     os.umask(0o022)
+    if job == "fast":
+        clear_wakes()
     lock_path = p(EXPORT_CACHE) + "/" + job + ".lock"
     lock = open(lock_path, "a")
     try:
@@ -804,6 +852,8 @@ def main():
     now = int(os.environ.get("NAS_EXPORT_NOW", "0")) if TEST_ROOT else 0
     now = now or int(time.time())
     if job == "fast":
+        if "--always" not in args and not demanded(now):
+            return 0
         fast_job(now)
     else:
         slow_job(now)

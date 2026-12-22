@@ -45,6 +45,7 @@ SMARTCTL="${NAS_SMARTCTL:-smartctl}"
 # device type against the new drive before trusting tier3-health's output.
 TIER3_SMART_DEVTYPE="${NAS_TIER3_SMART_DEVTYPE:-sntasmedia}"
 SYSTEMCTL="${NAS_SYSTEMCTL:-systemctl}"
+JOURNALCTL="${NAS_JOURNALCTL:-journalctl}"
 FLOCK="${NAS_FLOCK:-flock}"
 FINDMNT="${NAS_FINDMNT:-findmnt}"
 LSBLK="${NAS_LSBLK:-lsblk}"
@@ -60,6 +61,7 @@ NAS_SITE="${NAS_SITE:-/etc/nas-stack/site}"
 SANOID_CONF="${NAS_SANOID_CONF:-/etc/sanoid/sanoid.conf}"
 DATE_BIN="${NAS_DATE:-date}"
 TIMEDATECTL="${NAS_TIMEDATECTL:-timedatectl}"
+TIMESYNC_FILE="${NAS_TIMESYNC_FILE:-/run/systemd/timesync/synchronized}"
 TIMEOUT_BIN="${NAS_TIMEOUT:-timeout}"
 
 POOL="${NAS_POOL:-vault}"
@@ -164,7 +166,10 @@ GFS_YEARLY=10
 # to protect, but had no equivalent guard anywhere. Never persist a
 # timestamp taken from a clock that hasn't been asserted synchronized --
 # checked at every entry point that can write state, before it does.
+# "Synchronized" = at least once since boot (TIMESYNC_FILE), else
+# NTPSynchronized now; the reason is at nas-maint's clock_synced.
 clock_synced() {
+	[ -e "$TIMESYNC_FILE" ] && return 0
 	[ "$($TIMEOUT_BIN 10 "$TIMEDATECTL" show -p NTPSynchronized --value 2>/dev/null)" = "yes" ]
 }
 
@@ -224,68 +229,52 @@ strip_lz() {
 
 state_read() {
 	ST_ANCHOR_CLOSED_TS=0
+	ST_ANCHOR_RAW=""
+	ST_ANCHOR_MALFORMED=0
 	ST_DISPOSITION=seeded
 	ST_SUSPEND_UNTIL=0
+	anchor_seen=0
 	[ -f "$STATE_FILE" ] || return 0
 	while IFS='=' read -r k v; do
 		case "$k" in
-			anchor_closed_ts) ST_ANCHOR_CLOSED_TS="$v" ;;
+			anchor_closed_ts) ST_ANCHOR_CLOSED_TS="$v"; anchor_seen=1 ;;
 			anchor_disposition) ST_DISPOSITION="$v" ;;
 			suspend_until_ts) ST_SUSPEND_UNTIL="$v" ;;
 		esac
 	done < "$STATE_FILE"
+	ST_ANCHOR_RAW=$ST_ANCHOR_CLOSED_TS
 
-	# Validity guard -- a non-numeric stored value (disk corruption, a
-	# hand-edit, anything) breaks every downstream numeric comparison and
-	# add_days_calendar call with a raw shell error instead of a clean
-	# failure. Reject and fall back to the safe default rather than trust
-	# the file blindly.
+	# Validity guard. Both numeric fields are only ever test-compared
+	# (`-eq 0`, `-gt "$now"`) and handed to `date -d "@$ts"`, all base 10,
+	# so a leading zero is harmless once stripped; neither reaches $(( )).
+	# A value that is not all digits, or wider than 18 digits (an int64
+	# overflow in `[ ]`), would break those comparisons with a raw shell
+	# error, so it never reaches them: the field reads as 0 for every
+	# numeric test.
 	#
-	# NOT actually mirroring an existing nas-maint state-validation rule
-	# -- an earlier version of this comment claimed it was, unverified.
-	# Checked directly against nas-maint's real source before writing
-	# this correction: its own state read (load_state_fresh/get_key/
-	# guard_backward) has no equivalent numeric guard at all.
-	# guard_backward()'s `[ "$val" -gt ... ]` is itself unguarded against
-	# non-numeric input (confirmed directly: `[ "garbage" -gt "123" ]`
-	# errors "Illegal number" under dash), and suspend_until fields get
-	# zero validation, not even that. The ONLY `[!0-9]*` pattern anywhere
-	# in nas-maint validates a CLI argument (`suspend <hours>`), not a
-	# stored state value -- a different problem entirely. This guard is a
-	# genuine improvement nas-backup adds on its own merits, not a
-	# faithful mirror of a nas-maint precedent that turns out not to
-	# exist in that form.
-	#
-	# UPDATE 2026-08-04: nas-maint has since grown that guard, so the
-	# precedent now exists -- but it is NOT this shape. Its review found
-	# `''|*[!0-9]*)` alone leaks three ways under dash: a leading zero is
-	# octal in $(( )), `[!0-9-]` lets a misplaced `-` through, and an
-	# all-digit value can still overflow int64. Where THESE TWO fields
-	# stand, measured rather than assumed:
-	#   - octal: NOT reachable. Neither field ever reaches $(( )) -- they
-	#     are only test-compared (`-eq 0`, `-gt "$now"`) and handed to
-	#     `date -d "@$ts"`, all of which parse base 10. Recheck this the
-	#     moment either value gains an arithmetic consumer.
-	#   - misplaced `-`: NOT reachable. Unlike nas-maint (which stores -1
-	#     as a real anchor value) this guard rejects every `-`, and 0 is the
-	#     only sentinel.
-	#   - int64 overflow: WAS reachable, CLOSED below. A 20-digit
-	#     anchor_closed_ts passed this guard and then errored at
-	#     compute_owed's `[ ... -eq 0 ]` (measured: `[: Illegal number`,
-	#     plus `date: invalid date` from cmd_status) -- an all-digit string
-	#     can still be wider than the shell's int64. Length-checked after
-	#     the case below, the same way nas-maint's guard_numeric() does.
-	#     Leading zeros are stripped first so a zero-padded small number is
-	#     not rejected on its padding.
-	# Direction still matters: 0 means "never closed" /
-	# "not suspended" -- the same posture a fresh, never-seeded state
-	# already has, which pushes compute_owed toward attempting a backup
-	# sooner, not toward reading falsely healthy.
+	# The two fields differ in what 0 then means:
+	#   - suspend_until_ts: 0 is "not suspended", the safe direction.
+	#   - anchor_closed_ts: 0 is "never seeded", which owes nothing until a
+	#     manual `run --force` -- unsafe for a value that was there but
+	#     unreadable. A present-but-malformed anchor sets
+	#     ST_ANCHOR_MALFORMED=1 instead, and compute_owed treats it as
+	#     corrupt: closed one slot before the current one, so the current
+	#     slot is owed inside its late window, and status says
+	#     "unreadable in the state file". ST_ANCHOR_RAW keeps the stored
+	#     text so run and suspend write it back unchanged (state_anchor_out)
+	#     and the corruption stays visible until a run or skip closes a
+	#     slot. An absent key or absent state file is still never seeded.
 	case "$ST_ANCHOR_CLOSED_TS" in
-		''|*[!0-9]*) ST_ANCHOR_CLOSED_TS=0 ;;
+		''|*[!0-9]*)
+			ST_ANCHOR_CLOSED_TS=0
+			[ "$anchor_seen" -eq 1 ] && ST_ANCHOR_MALFORMED=1
+			;;
 		*)
 			ST_ANCHOR_CLOSED_TS="$(strip_lz "$ST_ANCHOR_CLOSED_TS")"
-			[ "${#ST_ANCHOR_CLOSED_TS}" -gt 18 ] && ST_ANCHOR_CLOSED_TS=0
+			if [ "${#ST_ANCHOR_CLOSED_TS}" -gt 18 ]; then
+				ST_ANCHOR_CLOSED_TS=0
+				ST_ANCHOR_MALFORMED=1
+			fi
 			;;
 	esac
 	case "$ST_SUSPEND_UNTIL" in
@@ -295,11 +284,23 @@ state_read() {
 			[ "${#ST_SUSPEND_UNTIL}" -gt 18 ] && ST_SUSPEND_UNTIL=0
 			;;
 	esac
-	# `[ ... ] && x=0` above is the LAST command in each branch, so its exit
-	# status is state_read's when the length test is false. Return 0
+	# The suspend branch's `[ ... ] && x=0` above is the last command run,
+	# so its false length test would be state_read's exit status. Return 0
 	# explicitly -- a caller adding `state_read || die` later would otherwise
-	# see a spurious failure on a perfectly valid short timestamp.
+	# see a spurious failure on a perfectly valid state file.
 	return 0
+}
+
+# The anchor a read-modify-write (run, suspend) puts back: the stored text
+# itself when it is malformed, so status keeps saying "unreadable" rather
+# than a later read taking a written 0 for "never seeded". Call after
+# state_read.
+state_anchor_out() {
+	if [ "$ST_ANCHOR_MALFORMED" -eq 1 ]; then
+		printf '%s' "$ST_ANCHOR_RAW"
+	else
+		printf '%s' "$ST_ANCHOR_CLOSED_TS"
+	fi
 }
 
 state_write() {
@@ -404,7 +405,7 @@ compute_owed() {
 	next_early=$(add_days_calendar "$NEXT_ANCHOR_TS" "-$TOLERANCE_EARLY_DAYS")
 	cur_late=$(add_days_calendar "$CUR_ANCHOR_TS" "$TOLERANCE_LATE_DAYS")
 
-	if [ "$ST_ANCHOR_CLOSED_TS" -eq 0 ]; then
+	if [ "$ST_ANCHOR_MALFORMED" -eq 0 ] && [ "$ST_ANCHOR_CLOSED_TS" -eq 0 ]; then
 		# Never seeded. Nothing is owed until a first `run --force`
 		# (BACKUP_PLAN.md: the first capture is operator-started). That
 		# run seeds the current slot -- or the next one, inside its early
@@ -430,8 +431,12 @@ compute_owed() {
 	# written by this code (skip and early runs close at most the next
 	# one): it reads as corrupt, and corrupt resolves toward running a
 	# backup -- treated as closed one slot before the current one, so the
-	# current slot is owed if still inside its late window.
-	closed=$(anchor_at_or_before "$ST_ANCHOR_CLOSED_TS") || closed=""
+	# current slot is owed if still inside its late window. A malformed
+	# stored value (state_read) takes the same corrupt path.
+	closed=""
+	if [ "$ST_ANCHOR_MALFORMED" -eq 0 ]; then
+		closed=$(anchor_at_or_before "$ST_ANCHOR_CLOSED_TS") || closed=""
+	fi
 	if [ -z "$closed" ] || [ "$closed" -gt "$NEXT_ANCHOR_TS" ]; then
 		ANCHOR_CORRUPT=1
 		closed=$(add_days_calendar "$CUR_ANCHOR_TS" "-$INTERVAL_DAYS")
@@ -586,7 +591,7 @@ cmd_run() {
 
 	state_lock_acquire
 	state_read
-	state_write "$ST_ANCHOR_CLOSED_TS" "$ST_DISPOSITION" 0
+	state_write "$(state_anchor_out)" "$ST_DISPOSITION" 0
 	state_lock_release
 	echo "cleared any active suspend; next scheduled window will run normally"
 }
@@ -676,7 +681,7 @@ cmd_suspend() {
 	state_read
 	now=$("$DATE_BIN" +%s)
 	until_ts=$((now + hours * 3600))
-	state_write "$ST_ANCHOR_CLOSED_TS" "$ST_DISPOSITION" "$until_ts"
+	state_write "$(state_anchor_out)" "$ST_DISPOSITION" "$until_ts"
 	state_lock_release
 	printf 'suspended until %s\n' "$("$DATE_BIN" -d "@$until_ts" '+%Y-%m-%d %H:%M')"
 }
@@ -1045,6 +1050,17 @@ do_capture_and_derive() {
 	pt_disk=$(boot_disk) || return 1
 	pt_lines=$(boot_disk_lines "$pt_disk") || return 1
 
+	# os-root must be mounted where the rsync writes. Unmounted, the copy
+	# would land in whatever filesystem holds the bare mountpoint directory
+	# (the parent dataset, or / when the whole vault is unmounted), the
+	# snapshot below would freeze stale data, and the run would report
+	# success. findmnt with a path matches only a mountpoint, so anything
+	# but exactly this dataset as the source refuses.
+	if [ "$("$FINDMNT" -n -o SOURCE "/$root_ds" 2>/dev/null)" != "$root_ds" ]; then
+		echo "nas-backup: os-root is not mounted at /$root_ds -- capture refused" >&2
+		return 1
+	fi
+
 	# 1. rsync refresh of the bundled layout (root/efi/meta together, so
 	#    one snapshot below freezes all of it atomically).
 	#
@@ -1088,6 +1104,21 @@ do_capture_and_derive() {
 
 	# 2. freeze this generation
 	"$ZFS" snapshot "$root_ds@$gen_tag" || return 1
+
+	# The public key the artifact below is encrypted to must belong to the
+	# local private key, or every weekly artifact would be unrestorable
+	# with it while status stays green (only the baseline is decrypted
+	# weekly). Checked after the snapshot, so the vault-side generation
+	# still exists; on a mismatch only the /recovery artifact is withheld.
+	# Messages name the files, never their contents.
+	if ! t1pub=$(age-keygen -y "$AGE_TIER1_KEY" 2>/dev/null) || [ -z "$t1pub" ]; then
+		echo "nas-backup: cannot read age-tier1.key -- capture refused" >&2
+		return 1
+	fi
+	if [ "$(grep -v '^#' "$AGE_TIER1_PUB" 2>/dev/null | grep -v '^[[:space:]]*$')" != "$t1pub" ]; then
+		echo "nas-backup: age-tier1.pub does not match age-tier1.key -- capture refused" >&2
+		return 1
+	fi
 
 	# 3. derive /recovery's current copy: zfs send -c (compressed form,
 	#    reuses the on-disk zstd-3 representation) | age -R (public key,
@@ -1331,6 +1362,14 @@ tier3_ensure_imported() {
 
 cmd_tier3_sync() {
 	tier3_ensure_imported
+	# An imported pool can still be unusable: one whose drive dropped is
+	# SUSPENDED (I/O halted) yet still lists, and a send into it hangs in
+	# D state. Only ONLINE proceeds; no answer reads as UNKNOWN.
+	t3health=$("$ZPOOL" list -H -o health "$TIER3_POOL" 2>/dev/null) || t3health=""
+	if [ "$t3health" != ONLINE ]; then
+		echo "nas-backup tier3-sync: the tier-3 pool is ${t3health:-UNKNOWN}: replug the drive, then \`zpool clear $TIER3_POOL\` (or reboot)" >&2
+		exit 1
+	fi
 	# `[ -d ]` passes on the permanent stub directory whether or not the
 	# drive is mounted (BUG-058): unmounted, the multi-GB send stream +
 	# encrypted copy would land on the ROOT filesystem under the stub,
@@ -1474,6 +1513,12 @@ cmd_tier3_health() {
 		echo "nas-backup tier3-health: could not auto-detect the tier-3 device (is $TIER3_POOL imported?) -- set NAS_TIER3_DEVICE=/dev/sdX instead" >&2
 		exit 2
 	fi
+
+	# The pool's health is shown, never a gate: SMART is exactly what to
+	# look at when the pool is not ONLINE (tier3-sync refuses then). No
+	# line when the pool is not imported (possible with NAS_TIER3_DEVICE).
+	t3health=$("$ZPOOL" list -H -o health "$TIER3_POOL" 2>/dev/null) || t3health=""
+	[ -n "$t3health" ] && echo "pool health: $t3health"
 
 	out=$("$SMARTCTL" -d "$TIER3_SMART_DEVTYPE" -a "$dev" 2>&1)
 	overall_raw=$(printf '%s\n' "$out" | grep -i "SMART overall-health" | awk -F': ' '{print $2}')
@@ -2060,6 +2105,53 @@ cmd_snapshot_hook() {
 # Dispatch
 # ---------------------------------------------------------------------
 
+# run --force: start the unit, then say what the run did. The unit is
+# Type=oneshot, so `systemctl start` blocks until the run ends and exits
+# non-zero both when the run fails and when the start is refused; its
+# exit status alone cannot tell them apart. The unit's InvocationID can:
+# systemd keeps the last one while the unit is inactive, so an unchanged
+# ID after the start means this request ran nothing. ActiveState read
+# before the start tells a start that joined a run already in progress
+# (that run's own exit status is what systemctl returns) from one that
+# was refused. A new ID gets that invocation's journal lines -- the
+# run's own and systemd's about it -- and one outcome line. Every
+# decline path in do_scheduled_run exits 0, so a failed Result is never
+# a decline; a decline is a successful run that left the flag in place.
+# Exit status: 0 only for "run finished OK".
+force_run_and_report() {
+	fr_state=$("$SYSTEMCTL" show -p ActiveState --value nas-backup.service 2>/dev/null)
+	fr_before=$("$SYSTEMCTL" show -p InvocationID --value nas-backup.service 2>/dev/null)
+	"$SYSTEMCTL" start nas-backup.service
+	fr_after=$("$SYSTEMCTL" show -p InvocationID --value nas-backup.service 2>/dev/null)
+	if [ "$fr_after" = "$fr_before" ]; then
+		rm -f "$FORCE_FLAG_FILE"
+		case $fr_state in
+		activating|deactivating)
+			echo "nas-backup run --force: a backup run was already in progress; this request did not run -- run it again once it finishes" >&2 ;;
+		*)
+			echo "nas-backup run --force: could not start nas-backup.service -- nothing ran; \`systemctl status nas-backup.service\` says why" >&2 ;;
+		esac
+		exit 1
+	fi
+	"$JOURNALCTL" -o cat --no-pager "_SYSTEMD_INVOCATION_ID=$fr_after" + "INVOCATION_ID=$fr_after" 2>/dev/null
+	fr_result=$("$SYSTEMCTL" show -p Result --value nas-backup.service 2>/dev/null)
+	if [ "$fr_result" != success ]; then
+		rm -f "$FORCE_FLAG_FILE"
+		if [ "$fr_result" = exit-code ]; then
+			fr_status=$("$SYSTEMCTL" show -p ExecMainStatus --value nas-backup.service 2>/dev/null)
+			echo "nas-backup run --force: run FAILED (exit $fr_status) -- see the lines above" >&2
+		else
+			echo "nas-backup run --force: run FAILED (${fr_result:-no result}) -- see the lines above" >&2
+		fi
+		exit 1
+	fi
+	if [ -f "$FORCE_FLAG_FILE" ]; then
+		echo "nas-backup run --force: force request not run -- see the lines above; run it again once that has cleared" >&2
+		exit 1
+	fi
+	echo "nas-backup run --force: run finished OK"
+}
+
 main() {
 	# No arguments is NOT the scheduled run (changed 2026-08-08). It used to
 	# be, matching nas-maint, and the same keystroke therefore did nothing
@@ -2114,15 +2206,11 @@ main() {
 				mkdir -p "$STATE_DIR"
 				: > "$FORCE_FLAG_FILE"
 				# Flag must exist BEFORE the start (the service reads it
-				# at startup), but a failed start must not leave it armed
-				# for the 03:00 timer to fire days later (BUG-060) -- the
-				# consumer's 1h expiry is the backstop, this is the fast
-				# path.
-				if ! "$SYSTEMCTL" start nas-backup.service; then
-					rm -f "$FORCE_FLAG_FILE"
-					echo "nas-backup run --force: systemctl start FAILED -- nothing started, force flag removed" >&2
-					exit 1
-				fi
+				# at startup), but a start that ran nothing for this
+				# request must not leave it armed for the 03:30 timer to
+				# fire days later (BUG-060) -- the consumer's 1h expiry
+				# is the backstop, this is the fast path.
+				force_run_and_report
 			else
 				cmd_run
 			fi

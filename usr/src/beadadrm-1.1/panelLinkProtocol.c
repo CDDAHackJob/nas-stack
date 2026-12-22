@@ -1,6 +1,11 @@
 /**
  * panel-link_protocol.c
  *
+ * Modified by HackJob, 2026-12-22, from JT365/beada branch ub-6.11.0
+ * (commit 9e4d98f1e88c): the unused raw_video_str and fillPLReset (which
+ * wedges the panel's stream) are removed, and the GBK-encoded comments are
+ * replaced by English. See README.provenance.
+ *
  * Panel-Link Protocol Implement
  *  - Weidong Zhou
  *
@@ -31,11 +36,10 @@
 #define PL_VERSION                 1
 #define PL_FMT_STR_LEN         256
 
-#pragma pack(push) //�������״̬
-#pragma pack(1)   // 1 bytes����
+#pragma pack(push) // save the current packing
+#pragma pack(1)   // 1-byte packing
 
 static const char protocol_str[] = "PANEL-LINK";
-const char raw_video_str[] = "video/x-raw, format=BGR16, height=480, width=800, framerate=0/1";
 
 typedef struct _PANELLINK_STREAM_TAG {
 	unsigned char protocol_name[10];
@@ -45,7 +49,7 @@ typedef struct _PANELLINK_STREAM_TAG {
 	unsigned short checksum16;
 } PANELLINK_STREAM_TAG;
 
-#pragma pack(pop)//�ָ�����״̬
+#pragma pack(pop) // restore the saved packing
 
 static unsigned short checksum16(unsigned short *buf, int nword)
 {
@@ -61,9 +65,9 @@ static unsigned short checksum16(unsigned short *buf, int nword)
 
 static inline int packageDummyPL(unsigned char * data,
                                  unsigned char value)
-{   	
+{
     PANELLINK_STREAM_TAG * pTemp = (PANELLINK_STREAM_TAG *)data;
-	
+
     pTemp->type = value;
     pTemp->version = PL_VERSION;
     memcpy(pTemp->protocol_name, protocol_str, strlen(protocol_str));
@@ -74,7 +78,7 @@ static inline int packageDummyPL(unsigned char * data,
 }
 
 // - fillPLStart -
-//   len 
+//   len
 //       in -  length of buffer
 //       out - length of PL payload
 //   fmt
@@ -83,22 +87,22 @@ static inline int packageDummyPL(unsigned char * data,
 int fillPLStart(unsigned char * data,
                    unsigned int * len,
                    const char* fmt)
-{    	
+{
 	size_t length;
 
-    // check length of data       	
+    // check length of data
     if (*len < sizeof(PANELLINK_STREAM_TAG))
     	return -1;
-    	
+
     PANELLINK_STREAM_TAG * pTemp = (PANELLINK_STREAM_TAG *)data;
 
-    memset(pTemp->fmtstr, 0, PL_FMT_STR_LEN);    
+    memset(pTemp->fmtstr, 0, PL_FMT_STR_LEN);
     if (fmt != NULL) {
         // length of format string should less than PL_FMT_STR_LEN
         if ((length = strlen((const char*)fmt)) < PL_FMT_STR_LEN) {
             memcpy(pTemp->fmtstr, fmt, strlen((const char*)fmt));
         }
-        else 
+        else
             return -2;
     }
 
@@ -107,33 +111,17 @@ int fillPLStart(unsigned char * data,
 }
 
 // - fillPLEnd -
-//   len 
+//   len
 //       in -  length of buffer
 //       out - length of PL payload
 //
 int fillPLEnd(unsigned char * data,
                  unsigned int * len)
 {
-    // check length of data       	
+    // check length of data
     if (*len < sizeof(PANELLINK_STREAM_TAG))
     	return -1;
 
-    *len =  sizeof(PANELLINK_STREAM_TAG);   	
+    *len =  sizeof(PANELLINK_STREAM_TAG);
     return (packageDummyPL(data, PL_TYPE_END));
-}
-
-// - fillPLReset -
-//   len 
-//       in -  length of buffer
-//       out - length of PL payload
-//
-int fillPLReset(unsigned char * data,
-                   unsigned int * len)
-{ 
-    // check length of data       	
-    if (*len < sizeof(PANELLINK_STREAM_TAG))
-    	return -1;
-
-    *len =  sizeof(PANELLINK_STREAM_TAG);   	    	
-    return (packageDummyPL(data, PL_TYPE_RESET));    
 }

@@ -1,6 +1,11 @@
 /**
  * status-link_protocol.h
  *
+ * Modified by HackJob, 2026-12-22, from JT365/beada branch ub-6.11.0
+ * (commit 9e4d98f1e88c): the prototypes of the removed helpers fillSLReset,
+ * fillSLResetPL and fillSLResetAN are gone, and the GBK-encoded comments
+ * are replaced by English. See README.provenance.
+ *
  * Status-Link Protocol Implement
  *  - Weidong Zhou
  *
@@ -24,8 +29,8 @@
 
 #define MIN_Buffer_Size 512
 
-#pragma pack(push) //�������״̬
-#pragma pack(1)   // 1 bytes����
+#pragma pack(push) // save the current packing
+#pragma pack(1)   // 1-byte packing
 
 typedef struct _STATUSLINK_INFO {
 	unsigned short firmware_version;
@@ -41,24 +46,15 @@ typedef struct _STATUSLINK_INFO {
 	unsigned char current_brightness;
 }  STATUSLINK_INFO;
 
-#pragma pack(pop)//�ָ�����״̬
+#pragma pack(pop) // restore the saved packing
 
 #ifdef __cplusplus
 extern "C"
 {
 #endif
 
-// - fillSLReset -
-//   len 
-//       in -  length of buffer
-//       out - length of SL payload
-//   value
-//       in - value of backlight level.
-//
-int fillSLReset(unsigned char * data, unsigned int * len);
-
 // - fillSLSetBL -
-//   len 
+//   len
 //       in -  length of buffer
 //       out - length of SL payload
 //   value
@@ -67,7 +63,7 @@ int fillSLReset(unsigned char * data, unsigned int * len);
 int fillSLSetBL(unsigned char * data, unsigned int * len, unsigned char value);
 
 // - fillSLGetInfo -
-//   len 
+//   len
 //       in -  length of buffer
 //       out - length of SL payload
 //   value
@@ -76,16 +72,13 @@ int fillSLSetBL(unsigned char * data, unsigned int * len, unsigned char value);
 int fillSLGetInfo(unsigned char * data, unsigned int * len);
 
 // - retrivSLGetInfo -
-//   len 
+//   len
 //       in -  length of buffer
 //       out - length of SL payload
 //   value
 //       in - value of backlight level.
 //
 int retrivSLGetInfo(unsigned char * data, unsigned int len, STATUSLINK_INFO * info);
-
-int fillSLResetPL(unsigned char * data, unsigned int * len);
-int fillSLResetAN(unsigned char * data, unsigned int * len);
 
 #ifdef __cplusplus
 }  // extern C

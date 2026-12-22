@@ -42,6 +42,9 @@ STATUS_FILE="$STATUS_DIR/status"
 
 INTERVAL="${NAS_FANCTL_INTERVAL:-30}"
 STALE="${NAS_FANCTL_STALE:-900}"
+UPTIME_FILE="${NAS_FANCTL_UPTIME:-/proc/uptime}"
+# Test only: exit after this many ticks. Unset in the unit: runs forever.
+TICKS="${NAS_FANCTL_TICKS:-}"
 
 # NAS_HWMON_DIR MUST NEVER FALL BACK. If it is set and no nct6798 is found
 # beneath it, this daemon dies loudly rather than retrying /sys/class/hwmon --
@@ -116,7 +119,7 @@ read_temps() {
 				if (max == "" || t + 0 > max) max = t + 0
 				next
 			}
-			corrupt++                               # garbage / negative / 200 C
+			corrupt++                               # `?` (awake, no temp) / garbage / 200 C
 		}
 		END {
 			printf "%d %d %d %d\n", rows + 0, valid + 0, corrupt + 0,
@@ -217,14 +220,29 @@ fi
 
 trap 'exit 0' TERM INT HUP
 
-STARTED="$(date +%s)"
+# Seconds since boot, or empty when /proc/uptime cannot be read or
+# parsed. Boot grace is measured from BOOT, not from this process: a
+# restart while the feeder is stale must go blind at once, not spend
+# another STALE seconds at the floor.
+uptime_s() {
+	_up=""
+	# 2>/dev/null BEFORE the <: dash opens left to right.
+	read -r _up _ 2>/dev/null < "$UPTIME_FILE" || { echo ""; return; }
+	_up="${_up%%.*}"
+	case "$_up" in ''|*[!0-9]*) echo "" ;; *) echo "$_up" ;; esac
+}
+
 ZONE=""                 # empty = unknown; see next_zone()
 LAST_PWM=""
+LAST_CMD=""             # last value written; the change log compares to it
 HAD_READ=0              # a successful temperature read has happened at least once
 SETTLED=0               # ticks since the commanded value last changed
+WARNED_PARTIAL=0        # partial-corrupt warning logged for this spell
+N_TICK=0
 
 while :; do
 	NOW="$(date +%s)"
+	N_TICK=$((N_TICK + 1))
 
 	# Channel first: with no chip there is nothing this daemon can do, and
 	# limping on would leave the fans wherever they were with no owner. Exit
@@ -252,10 +270,12 @@ while :; do
 	fi
 
 	if [ "$AGE" -lt 0 ] || [ "$AGE" -gt "$STALE" ]; then
-		if [ "$HAD_READ" -eq 0 ] && [ "$((NOW - STARTED))" -le "$STALE" ]; then
+		UP="$(uptime_s)"
+		if [ "$HAD_READ" -eq 0 ] && [ -n "$UP" ] && [ "$UP" -le "$STALE" ]; then
 			# BOOT GRACE. No data yet, but no evidence of failure either:
 			# absence only becomes failure once the threshold elapses.
 			# Without this every boot spends a feeder cycle at full speed.
+			# An unreadable uptime is past grace: blind, maximum.
 			TARGET="$FLOOR"; PUB_ZONE=0; WHY="grace"; MAXT="-"
 		else
 			# BLIND -> MAXIMUM. Not the floor, not the last-held zone: with
@@ -296,7 +316,12 @@ while :; do
 			# maximum is exactly right for it.
 			TARGET="$PWM_MAX"; PUB_ZONE=3; WHY="partial-corrupt"; MAXT="-"
 			ZONE=""
-			log "WARNING: $CORRUPT corrupt row(s) alongside $VALID valid -- commanding maximum (partial blindness)"
+			# Once per spell: a drive that never reports a temperature
+			# ("?") would otherwise log every tick, 2880 lines a day.
+			if [ "$WARNED_PARTIAL" -eq 0 ]; then
+				log "WARNING: $CORRUPT corrupt row(s) alongside $VALID valid -- commanding maximum (partial blindness)"
+				WARNED_PARTIAL=1
+			fi
 		else
 			HAD_READ=1
 			ZONE="$(next_zone "$MAXT")"
@@ -304,30 +329,51 @@ while :; do
 			PUB_ZONE="$ZONE"; WHY="ok"
 		fi
 	fi
+	# Leaving the partial-corrupt state re-arms its one warning.
+	[ "$WHY" = "partial-corrupt" ] || WARNED_PARTIAL=0
 
 	# --- Assert ownership every cycle, never set-and-forget: the BIOS owns
 	# pwm7_enable at boot and an S3 resume can plausibly hand it back (trap 2,
 	# same class as the mpt2sas reset that defeats hd-idle re-parking). A
 	# reverted channel also means the PWM value itself is no longer ours, so
 	# force a rewrite rather than trusting LAST_PWM.
+	WRITE_FAIL=0
 	MODE=""
 	[ -r "$CHIP/pwm${CH}_enable" ] && read -r MODE < "$CHIP/pwm${CH}_enable" 2>/dev/null
 	if [ "$MODE" != "1" ]; then
-		printf '1\n' > "$CHIP/pwm${CH}_enable" 2>/dev/null || \
+		# Logged with the value read: a channel taken back from us is a
+		# fact worth keeping (its first start reads the BIOS's 5 too).
+		[ -n "$LAST_CMD" ] && log "pwm${CH}_enable read '${MODE}', not 1 -- taking the channel back"
+		if ! printf '1\n' > "$CHIP/pwm${CH}_enable" 2>/dev/null; then
 			log "WARNING: could not set pwm${CH}_enable=1"
+			WRITE_FAIL=1
+		fi
 		LAST_PWM=""
 	fi
 
 	if [ "$TARGET" != "$LAST_PWM" ]; then
 		if printf '%s\n' "$TARGET" > "$CHIP/pwm$CH" 2>/dev/null; then
-			[ -n "$LAST_PWM" ] && log "pwm$CH $LAST_PWM -> $TARGET (zone ${PUB_ZONE}, $WHY, max=${MAXT})"
+			# LAST_CMD, not LAST_PWM: LAST_PWM is emptied to force a
+			# rewrite, and that must not hide the change from the log.
+			if [ -z "$LAST_CMD" ]; then
+				log "start: pwm$CH $TARGET (zone ${PUB_ZONE}, $WHY, max=${MAXT})"
+			elif [ "$TARGET" != "$LAST_CMD" ]; then
+				log "pwm$CH $LAST_CMD -> $TARGET (zone ${PUB_ZONE}, $WHY, max=${MAXT})"
+			fi
 			LAST_PWM="$TARGET"
+			LAST_CMD="$TARGET"
 			SETTLED=0
 		else
 			log "WARNING: write to $CHIP/pwm$CH failed"
+			WRITE_FAIL=1
 		fi
 	else
 		SETTLED=$((SETTLED + 1))
+	fi
+	# A failed write means the fans may not be doing what we command: a
+	# fault, never "ok".
+	if [ "$WRITE_FAIL" -eq 1 ]; then
+		PUB_ZONE=3; WHY="write-failed"
 	fi
 
 	# --- Stall: commanded high but the tach is not following. Only evaluated
@@ -339,5 +385,9 @@ while :; do
 	fi
 
 	publish "$PUB_ZONE" "$TARGET" "$RPM" "$MAXT" "$WHY"
+	case "$TICKS" in
+		''|*[!0-9]*) ;;
+		*) [ "$N_TICK" -ge "$TICKS" ] && exit 0 ;;
+	esac
 	sleep "$INTERVAL"
 done

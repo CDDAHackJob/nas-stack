@@ -1,20 +1,24 @@
 #!/bin/bash
 # BACKUP_PIPELINE_TESTS.sh -- nas-backup's send/encrypt step, the capture's
-# rsync flags, the weekly staleness check and the snapshot hook's clock
-# guard.
+# rsync flags and refusals (os-root not mounted, tier-1 key mismatch),
+# `run --force`'s outcome report, the weekly staleness check and the
+# snapshot hook's clock guard.
 #
 # Run as root. Touches nothing real: zfs, zpool, age, rsync, sgdisk,
-# sanoid, findmnt, stty, timedatectl and date are fakes in $R/bin reached
-# through nas-backup's NAS_* seams; every state, artifact, dataset, site
-# and log path lives in $R, and the suite refuses to start if any seam
-# points elsewhere.
+# sanoid, findmnt, stty, timedatectl, date, systemctl and journalctl are
+# fakes in $R/bin reached through nas-backup's NAS_* seams; the real
+# age-keygen only makes and reads scratch keys in $R; every state,
+# artifact, dataset, site and log path lives in $R, and the suite refuses
+# to start if any seam points elsewhere.
 #
 # SCRIPT=<path> runs the suite against another copy. Controls: the
 # pre-change nas-backup fails P4, P5, P5b, P6c, P6d, C1, C3, C3b, S2, S3,
 # S5, S8 and H1; a copy whose send_and_encrypt ignores the send's exit code (a
 # plain pipe) fails P2 and P2b; a copy whose EXIT trap does not restore
 # the terminal fails P6d and P7c; a copy that dumps a fixed /dev/nvme0n1
-# with no boot-disk lookup (66a1f34) fails every PT check but PT1b.
+# with no boot-disk lookup (66a1f34) fails every PT check but PT1b; a
+# copy without sweep-2's E1, E3 and E6 fails M-unmounted, M-elsewhere,
+# K1, K2 and every F check.
 set -u
 TOP=$(cd "$(dirname "$0")/../.." && pwd)
 SCRIPT=${SCRIPT:-$TOP/usr/local/bin/nas-backup}
@@ -75,10 +79,24 @@ echo "$last" >> "$PR/sgdisk.log"
 for a; do case "$a" in --backup=*) echo table > "${a#--backup=}" ;; esac; done
 exit 0
 EOF
-# findmnt: the source of / and /boot/efi when asked by mountpoint (the
-# boot-disk lookup); any other call is tier3-sync's "is it mounted" check.
+# findmnt: the os-root source query (below), the source of / and
+# /boot/efi when asked by mountpoint (the boot-disk lookup); any other
+# call is tier3-sync's "is it mounted" check.
 cat > "$R/bin/findmnt" <<'EOF'
 #!/bin/sh
+# The capture's os-root check asks `-n -o SOURCE /$root_ds`; with
+# NAS_BACKUP_DS=$R/ds that path is //<R>/ds/os-root. ROOT_MNT picks the
+# answer: mounted (the dataset), elsewhere (another source), unmounted
+# (nothing, exit 1, as the real findmnt does for a non-mountpoint).
+case "$*" in
+	*"-o SOURCE /$PR/ds/os-root")
+		case "$ROOT_MNT" in
+			mounted) echo "$PR/ds/os-root" ;;
+			elsewhere) echo "testpool/other" ;;
+			*) exit 1 ;;
+		esac
+		exit 0 ;;
+esac
 case "$*" in
 	*"--mountpoint /boot/efi"*) [ -n "$EFI_SRC" ] && echo "$EFI_SRC" ;;
 	*"--mountpoint /"*) [ -n "$ROOT_SRC" ] && echo "$ROOT_SRC" ;;
@@ -120,18 +138,59 @@ cat > "$R/bin/date" <<EOF
 for a; do case "\$a" in -d|-d*|--date*) exec $REAL_DATE "\$@" ;; esac; done
 exec $REAL_DATE -d "@\$FAKE_NOW" "\$@"
 EOF
-printf '#!/bin/sh\necho testpool\nexit 0\n' > "$R/bin/zpool"
+# zpool (also the smartctl fake): the tier-3 pool is ONLINE when asked
+# its health, so tier3-sync proceeds; any other call names the pool.
+cat > "$R/bin/zpool" <<'EOF'
+#!/bin/sh
+case "$*" in *"-o health"*) echo ONLINE ;; *) echo testpool ;; esac
+exit 0
+EOF
+# systemctl and journalctl for `run --force`. ActiveState is SC_STATE;
+# InvocationID is SC_ID0 until a start, SC_ID1 after; a start exits SC_RC
+# and consumes the force flag as the service would, unless SC_FLAG=keep;
+# Result and ExecMainStatus are SC_RESULT and SC_STATUS.
+cat > "$R/bin/systemctl" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$PR/systemctl.log"
+case "$1" in
+	start)
+		: > "$PR/started"
+		[ "$SC_FLAG" = keep ] || rm -f "$NAS_BACKUP_STATE_DIR/.force"
+		exit "$SC_RC" ;;
+	show)
+		case "$*" in
+			*InvocationID*) if [ -f "$PR/started" ]; then echo "$SC_ID1"; else echo "$SC_ID0"; fi ;;
+			*ActiveState*) echo "$SC_STATE" ;;
+			*Result*) echo "$SC_RESULT" ;;
+			*ExecMainStatus*) echo "$SC_STATUS" ;;
+		esac
+		exit 0 ;;
+esac
+exit 1
+EOF
+cat > "$R/bin/journalctl" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$PR/journalctl.log"
+echo "RUN-LINE from the journal"
+EOF
 cat > "$R/bin/stty" <<'EOF'
 #!/bin/sh
 [ "$1" = -g ] && { echo SAVED-STATE; exit 0; }
 echo "$*" >> "$PR/stty.log"
 EOF
 chmod +x "$R/bin/"*
+# A real scratch key pair for the capture's key-match check (age-keygen
+# only reads the key file it is given), plus a second pair's public key
+# for the mismatch case.
+age-keygen -o "$R/tier1.key" 2>/dev/null && age-keygen -y "$R/tier1.key" > "$R/tier1.pub" \
+  && age-keygen -o "$R/other.key" 2>/dev/null && age-keygen -y "$R/other.key" > "$R/other.pub" \
+  || { echo "cannot make scratch age keys (age-keygen)"; exit 1; }
+cp "$R/tier1.pub" "$R/good.pub"
 
 printf '[testpool/test]\n\tuse_template = t\n[template_t]\n\tautosnap = yes\n' > "$R/sanoid.conf"
 export PR=$R NAS_ZFS=$R/bin/zfs NAS_AGE=$R/bin/age NAS_RSYNC=$R/bin/rsync \
   NAS_SGDISK=$R/bin/sgdisk NAS_SANOID=$R/bin/sanoid NAS_SANOID_CONF=$R/sanoid.conf \
-  NAS_TIMEDATECTL=$R/bin/timedatectl NAS_DATE=$R/bin/date NAS_ZPOOL=$R/bin/zpool \
+  NAS_TIMEDATECTL=$R/bin/timedatectl NAS_TIMESYNC_FILE=$R/no-timesync-file NAS_DATE=$R/bin/date NAS_ZPOOL=$R/bin/zpool \
   NAS_FINDMNT=$R/bin/findmnt NAS_STTY=$R/bin/stty NAS_SMARTCTL=$R/bin/zpool \
   NAS_LSBLK=$R/bin/lsblk NAS_DEV_DIR=$R/dev NAS_BYID_DIR=$R/by-id \
   NAS_BACKUP_STATE_DIR=$R/state NAS_RECOVERY_DIR=$R/recovery \
@@ -139,10 +198,12 @@ export PR=$R NAS_ZFS=$R/bin/zfs NAS_AGE=$R/bin/age NAS_RSYNC=$R/bin/rsync \
   NAS_MAINT_RUN_LOCK=$R/maint/.run.lock NAS_TIER3_MOUNT=$R/mnt \
   NAS_TIER3_LINK=$R/t3link NAS_BACKUP_DS=$R/ds NAS_SITE=$R/site \
   NAS_AGE_TIER1_PUB=$R/tier1.pub NAS_AGE_TIER1_KEY=$R/tier1.key \
-  NAS_POOL=testpool NAS_TIER3_POOL=testt3
+  NAS_POOL=testpool NAS_TIER3_POOL=testt3 \
+  NAS_SYSTEMCTL=$R/bin/systemctl NAS_JOURNALCTL=$R/bin/journalctl
 unset NAS_TIER3_DEVICE NAS_FLOCK NAS_TIMEOUT
 for v in NAS_ZFS NAS_AGE NAS_RSYNC NAS_SGDISK NAS_SANOID NAS_SANOID_CONF \
          NAS_TIMEDATECTL NAS_DATE NAS_ZPOOL NAS_FINDMNT NAS_STTY NAS_SMARTCTL \
+         NAS_SYSTEMCTL NAS_JOURNALCTL \
          NAS_LSBLK NAS_DEV_DIR NAS_BYID_DIR \
          NAS_BACKUP_STATE_DIR NAS_RECOVERY_DIR NAS_EVENTS_LOG NAS_BACKUP_LAST_FILE \
          NAS_MAINT_RUN_LOCK NAS_TIER3_MOUNT NAS_TIER3_LINK NAS_BACKUP_DS NAS_SITE \
@@ -161,11 +222,14 @@ check() {
 FINAL=$R/mnt/current/os-current.zfssend.age
 reset() {
   rm -rf "${R:?}/state" "${R:?}/recovery" "${R:?}/mnt" "${R:?}/ds" \
-    "${R:?}/site" "${R:?}/maint" "${R:?}"/*.log "${R:?}/out" "${R:?}/backup-last"
+    "${R:?}/site" "${R:?}/maint" "${R:?}"/*.log "${R:?}/out" "${R:?}/backup-last" \
+    "${R:?}/started"
   mkdir -p "$R/state" "$R/recovery/current" "$R/mnt/current" "$R/ds" "$R/site" "$R/maint"
   echo OLD > "$FINAL"
   export ZSEND=ok AGE_MODE=ok CLOCK=yes MON_RC=0 SNAP_TS="" SAN_TS="" \
-    ROOT_SRC=/dev/nvme1n1p2 EFI_SRC=/dev/nvme1n1p1 LSBLK_EMPTY=0 \
+    ROOT_SRC=/dev/nvme1n1p2 EFI_SRC=/dev/nvme1n1p1 LSBLK_EMPTY=0 ROOT_MNT=mounted \
+    SC_STATE=inactive SC_ID0=id0 SC_ID1=id1 SC_RC=0 SC_RESULT=success SC_STATUS=0 \
+    SC_FLAG=consume \
     FAKE_NOW=$("$REAL_DATE" -d '2026-12-18 03:31:00' +%s)
 }
 run() { sh "$SCRIPT" "$@" > "$R/out" 2>&1; echo $? > "$R/rc"; }
@@ -276,6 +340,60 @@ reset; touch -d '-3 hours' "$R/recovery/current/.boot-disk.txt.999.tmp"; capture
 check PT7 0 "$(ls -a "$R/recovery/current" | grep -c 'boot-disk.txt.*tmp')" "stale record temp removed (capture)"
 reset; touch "$R/mnt/current/.boot-disk.txt.999.tmp"; run tier3-sync
 check PT7b 0 "$(ls -a "$R/mnt/current" | grep -c 'boot-disk.txt.*tmp')" "stale record temp removed (tier3-sync)"
+
+# ---------- M: the capture refuses when os-root is not mounted ----------
+lines() { cat "$1" 2>/dev/null | grep -c .; }
+for m in unmounted elsewhere; do
+  reset; ROOT_MNT=$m; capture
+  check "M-$m" "1 1 0 0 1" \
+    "$(cat "$R/rc") $(grep -c 'os-root is not mounted at' "$R/out") $(lines "$R/rsync.log") $(cnt0 '^snapshot' "$R/zfs.log") $(lines "$R/events.log")" \
+    "$m: refused (exit 1, the line), no rsync, no snapshot, one (generic) event"
+done
+reset; capture
+check M-mounted "0 2" "$(cat "$R/rc") $(lines "$R/rsync.log")" "mounted: capture runs both rsync legs"
+
+# ---------- K: the capture refuses a pub that does not match the key ----------
+reset; cp "$R/other.pub" "$R/tier1.pub"; capture
+# (The fixture has no authorized_keys, so the run past the rsync also logs
+# that sev-1 event, as C3 shows; the refusal adds none of its own.)
+check K1 "1 1 2 1 0 1 0" \
+  "$(cat "$R/rc") $(grep -c 'age-tier1.pub does not match age-tier1.key' "$R/out") $(lines "$R/rsync.log") $(cnt0 '^snapshot' "$R/zfs.log") $(cnt0 '^send' "$R/zfs.log") $(cnt0 'scheduled run failed' "$R/events.log") $(cnt0 'age-tier1' "$R/events.log")" \
+  "mismatched pub: refused after rsync and snapshot, no send, the generic event only"
+cp "$R/good.pub" "$R/tier1.pub"
+reset; mv "$R/tier1.key" "$R/tier1.key.away"; capture
+check K2 "1 1 1 0" \
+  "$(cat "$R/rc") $(grep -c 'cannot read age-tier1.key' "$R/out") $(cnt0 '^snapshot' "$R/zfs.log") $(cnt0 '^send' "$R/zfs.log")" \
+  "missing key: refused after the snapshot, no send"
+mv "$R/tier1.key.away" "$R/tier1.key"
+reset; capture
+check K3 "0 1" "$(cat "$R/rc") $(cnt0 '^send' "$R/zfs.log")" "matching pair: the artifact is written"
+
+# ---------- F: run --force reports what the run did ----------
+flag() { [ -f "$R/state/.force" ] && echo flag || echo noflag; }
+has() { grep -cF -- "$1" "$R/out"; }
+reset; run run --force
+check F1 "0 1 1 noflag" "$(cat "$R/rc") $(has 'RUN-LINE') $(has 'run finished OK') $(flag)" "OK: journal lines, finished OK, exit 0"
+check F1b "1 1" "$(grep -c '_SYSTEMD_INVOCATION_ID=id1' "$R/journalctl.log") $(grep -c ' + INVOCATION_ID=id1' "$R/journalctl.log")" \
+  "journal asked for the run's own and systemd's lines of the new invocation"
+reset; SC_RC=1 SC_RESULT=exit-code SC_STATUS=1; run run --force
+check F2 "1 1 0" "$(cat "$R/rc") $(has 'run FAILED (exit 1)') $(has 'nothing started')" "failed: FAILED (exit 1), never 'nothing started'"
+reset; SC_RC=1 SC_RESULT=exit-code SC_STATUS=1 SC_FLAG=keep; run run --force
+check F3 "1 1 0 noflag" "$(cat "$R/rc") $(has 'run FAILED') $(has 'not run') $(flag)" "failed, flag left: FAILED, not 'not run', flag removed"
+# A refused start, and a start that joined a run already past its flag
+# check, never consume the flag (SC_FLAG=keep): only run --force removes it.
+reset; SC_ID1=id0 SC_RC=1 SC_FLAG=keep; run run --force
+check F4 "1 1 1 noflag 0" "$(cat "$R/rc") $(has 'could not start nas-backup.service') $(has 'systemctl status nas-backup.service') $(flag) $(lines "$R/journalctl.log")" "refused: could not start, points at systemctl status, flag removed, no journal read"
+for rc in 0 1; do
+  reset; SC_STATE=activating SC_ID1=id0 SC_RC=$rc SC_FLAG=keep; run run --force
+  check "F5-$rc" "1 1 0 noflag" "$(cat "$R/rc") $(has 'already in progress') $(has 'could not start') $(flag)" \
+    "joined a run in progress (start exit $rc): own line, flag removed"
+done
+reset; SC_FLAG=keep; run run --force
+check F6 "1 1 flag" "$(cat "$R/rc") $(has 'force request not run') $(flag)" "declined: not run, flag left, exit 1"
+reset; SC_ID0=""; run run --force
+check F7 "0 1" "$(cat "$R/rc") $(has 'run finished OK')" "first run since boot (no ID before): finished OK"
+reset; SC_RC=1 SC_RESULT=timeout SC_STATUS=0; run run --force
+check F8 "1 1 0" "$(cat "$R/rc") $(has 'run FAILED (timeout)') $(has 'exit 0')" "timeout: FAILED (timeout), never 'exit 0'"
 
 # ---------- S: weekly staleness (now: Fri 2026-12-18 03:31) ----------
 SL0=$("$REAL_DATE" -d '2026-12-18 03:00:00' +%s)

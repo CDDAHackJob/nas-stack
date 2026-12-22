@@ -102,7 +102,8 @@ def gate_counts():
                 # Refusals and `watch` stream events are kept apart: a
                 # stream start is not a refusal.
                 for key, label in (("counts", "gate refused in the last minute: "),
-                                   ("streams", "gate streams in the last minute: ")):
+                                   ("streams", "gate streams in the last minute: "),
+                                   ("faults", "gate faults in the last minute: ")):
                     c = state.get(key)
                     if isinstance(c, dict) and fmt(c):
                         lines.append(label + fmt(c))

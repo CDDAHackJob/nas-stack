@@ -6,8 +6,9 @@
 
       CPU + NVMe temps   0 processes, every tick   (hwmon reads in /sys)
       HDD temps          0 processes, every HDD_INTERVAL
-      zpool              1 process every ZPOOL_INTERVAL
-      disk map           2 processes every MAP_INTERVAL, to map bays to hwmon nodes
+      zpool              2 processes (timeout + zpool) every ZPOOL_INTERVAL
+      disk map           3 processes (sh, timeout, find) every MAP_INTERVAL, to
+                         map bays to hwmon nodes
 
   Every temperature this panel shows is already exported by the kernel:
 
@@ -361,11 +362,11 @@ local CONN_MAX_ROWS = 11
 
 -- Connection color-coding. A hand-edited whitelist (CONN_WHITELIST) maps known
 -- IPs/ports to a category; each category renders in its own color, unmatched
--- connections fall to 'unknown'. The file is re-read every tick (i.e. once per
--- conky update_interval, same cadence as the connection scan itself) so manual
--- edits appear promptly without a restart -- it is a plain io.open read of a
--- tiny file, no fork. CONN_CAT_IDS maps a category NAME (what the user writes
--- in the file) to the numeric id the conf's ${if_match} chain switches on;
+-- connections fall to 'unknown'. The file is re-read at most every
+-- GATE_INTERVAL (10 s), so manual edits appear within 10 s without a restart
+-- -- it is a plain io.open read of a tiny file, no fork. CONN_CAT_IDS maps a
+-- category NAME (what the user writes in the file) to the numeric id the
+-- conf's ${if_match} chain switches on;
 -- 0 (unknown) is the default/fallback for anything no rule matched. To ADD a
 -- category: add a name->id here, an ${if_match ... == id} arm in the conf's
 -- conn rows, and a color for it -- the ids are deliberately open-ended.
@@ -398,6 +399,10 @@ local PROC_NET_FILES = {
 local conn_in, conn_out             = {}, {}
 local conn_in_count, conn_out_count = 0, 0
 local conn_rules   = {}     -- parsed whitelist rules (see parse_conn_whitelist)
+-- Last-run times of the cheap 10 s gates (whitelist re-read, drive-health
+-- state parse), in one table: the main chunk is at Lua's 200-local limit.
+local GATE_INTERVAL = 10
+local GATE = { whitelist = -1e9, drive_health = -1e9 }
 
 -- When true, a spinning disk's power mode is checked (CHECK POWER MODE, which
 -- does NOT wake the drive) before its temperature is read.  A parked drive is
@@ -480,10 +485,12 @@ local SPINNING = {
 --   HW <block-dev> <hwmon-dir>        a drivetemp/nvme hwmon node and its disk
 --   <link-dir> <link-name> <target>   every /dev/disk/by-id and by-path symlink
 --                                     and its target (`../../sdX`)
--- Lua's stdlib has neither readdir nor readlink, hence the shell.  It costs two
--- processes (sh + one find): the hwmon loop is shell builtins only, and find
--- prints every link target in one pass.  A fork per device would be ~100
--- processes and ~150 ms of render-thread stall on every remap.
+-- Lua's stdlib has neither readdir nor readlink, hence the shell.  It costs
+-- three processes (sh, timeout, one find): the hwmon loop is shell builtins
+-- only, and find prints every link target in one pass.  A fork per device
+-- would be ~100 processes and ~150 ms of render-thread stall on every remap.
+-- The time limit sits on find alone (see sample_zpool); a timed-out find
+-- prints nothing, and map_disks then keeps the previous map.
 local MAP_CMD = [[
 for h in /sys/class/hwmon/hwmon*; do
   read -r n 2>/dev/null < "$h/name" || continue
@@ -496,7 +503,7 @@ for h in /sys/class/hwmon/hwmon*; do
     printf 'HW\t%s\t%s\n' "${b##*/}" "$h"
   done
 done
-find /dev/disk/by-id /dev/disk/by-path -maxdepth 1 -type l -printf '%h\t%f\t%l\n' 2>/dev/null
+timeout -k 1 5 find /dev/disk/by-id /dev/disk/by-path -maxdepth 1 -type l -printf '%h\t%f\t%l\n' 2>/dev/null
 ]]
 
 -- Re-resolve the bays this often, so a drive hot-swapped into a bay gets its
@@ -531,10 +538,13 @@ local fs_last    = -1e9
 -- perfectly plausible reading, so without this an unsampled pool would render a
 -- confident healthy zone before `zpool list` has ever succeeded. Safe defaults
 -- say an unproven pool is not a healthy pool -- it stays grey until one parse
--- lands. Set once and never cleared: a LATER failed sample leaves the last good
--- pct in place (sample_zpool returns early), and greying a value that is merely
--- a few minutes old would be a lie of a different kind.
-local zpool      = { capacity = '', alloc = '', size = '', pct = 0, seen = false }
+-- lands. `stale` is set by every LATER failed sample (no output, a '-' row
+-- from a faulted/suspended/exported pool, a timed-out `zpool list`) and
+-- cleared by the next good one: the last good values stay on the bar and
+-- text, and the zone goes grey -- the same "value kept, colour grey" a drive
+-- that stops answering gets. Grey here can mean the pool itself is broken,
+-- not only that a reader is late.
+local zpool      = { capacity = '', alloc = '', size = '', pct = 0, seen = false, stale = false }
 local fsinfo     = {}   -- key -> { pctf = '12.34' }, Use% to 2 decimal places
 
 -- Dataset fill gauges. Safe-init: every DATASETS key resolves to the
@@ -871,11 +881,11 @@ end
 -- reports power state WITHOUT waking the drive.  When parked, smartctl prints
 -- "Device is in STANDBY mode" and skips the device; when spun up it prints the
 -- power mode.  Parse stdout (conky's Lua cannot see popen exit codes reliably).
--- Any failure (smartctl missing, parse miss) returns false, so the panel never
--- blanks a drive it merely failed to probe.
+-- Any failure (smartctl missing, parse miss, time limit) returns false, so the
+-- panel never blanks a drive it merely failed to probe.
 local function is_standby(dev)
 	if not dev then return false end
-	local p = io.popen('smartctl -n standby -i ' .. dev .. ' 2>&1', 'r')
+	local p = io.popen('timeout -k 1 5 smartctl -n standby -i ' .. dev .. ' 2>&1', 'r')
 	if not p then return false end
 	local out = p:read('*a') or ''
 	p:close()
@@ -914,8 +924,12 @@ end
 -- half-full bar beside a temp bar in the danger zone, which is the same
 -- usage-says-one-thing/temp-says-another confusion this mapping removes.
 -- E-core rows hold a single logical CPU, where both formulas agree anyway.
+--
+-- Only the first eight fields count (user nice system idle iowait irq softirq
+-- steal). guest and guest_nice (9, 10) are already included in user and nice,
+-- so adding them counts a VM's time twice. NAS_PROC_STAT is the test seam.
 local function sample_usage()
-	local f = io.open('/proc/stat', 'r')
+	local f = io.open(os.getenv('NAS_PROC_STAT') or '/proc/stat', 'r')
 	if not f then return end
 
 	local raw = {}
@@ -926,6 +940,7 @@ local function sample_usage()
 			local field = 0
 			for v in rest:gmatch('%d+') do
 				field = field + 1
+				if field > 8 then break end
 				v = tonumber(v)
 				total = total + v
 				-- fields 4 and 5 are idle and iowait
@@ -971,32 +986,39 @@ local function sample_zpool()
 	-- Backward-clock clamp (BUG-067a, all five gates): an NTP step-back of
 	-- S seconds leaves the gate timestamp in the future and freezes the
 	-- sampler for ~S -- fresh-looking but frozen data, not grey. One line,
-	-- same clock-trust family as the feeders' NTPSynchronized gate.
+	-- same clock-trust family as the feeders' clock gate.
 	if now < zpool_last then zpool_last = now end
 	if now - zpool_last < ZPOOL_INTERVAL then return end
 	zpool_last = now
 
-	local p = io.popen('zpool list -Ho capacity,alloc,size ' .. ZPOOL_NAME .. ' 2>/dev/null', 'r')
-	if not p then return end
-	local line = p:read('*l')
-	p:close()
-	if not line then return end
+	-- `timeout -k 1 5`: a hung `zpool list` must not stall the render thread
+	-- (every popen here is read on conky's draw path). It bounds an
+	-- interruptible hang only: a child stuck in uninterruptible sleep (D
+	-- state) cannot be killed and still stalls the read.
+	local p = io.popen('timeout -k 1 5 zpool list -Ho capacity,alloc,size ' ..
+	                   ZPOOL_NAME .. ' 2>/dev/null', 'r')
+	local line
+	if p then
+		line = p:read('*l')
+		p:close()
+	end
 
-	local cap, alloc, size = line:match('^(%S+)%s+(%S+)%s+(%S+)')
-	if not cap then return end
-	-- seen only lands on a NUMERIC parse (BUG-066): `zpool list` prints
-	-- '-' for an unavailable/suspended pool, which matched the row pattern
-	-- above -- pct fell to 0 AND seen went true, so the capacity bar
-	-- asserted a confident green/empty on a faulted pool. The seen guard's
-	-- own comment promises grey "until one parse lands"; a failed numeric
-	-- parse is not a landed parse.
-	local pct_n = tonumber((cap:gsub('%%', '')))
-	if not pct_n then return end
+	local cap, alloc, size = (line or ''):match('^(%S+)%s+(%S+)%s+(%S+)')
+	-- A landed parse needs a NUMERIC capacity (BUG-066): `zpool list` prints
+	-- '-' for an unavailable/suspended pool, which matches the row pattern.
+	-- Every failure (no fork, no output, timeout, '-' row) marks the reading
+	-- stale and keeps the last good values; see the `zpool` table's comment.
+	local pct_n = cap and tonumber((cap:gsub('%%', '')))
+	if not pct_n then
+		zpool.stale = true
+		return
+	end
 	zpool.capacity = cap
 	zpool.alloc    = alloc
 	zpool.size     = size
 	zpool.pct      = pct_n
 	zpool.seen     = true
+	zpool.stale    = false
 end
 
 -- Filesystem usage for FS_MOUNTS. One `df` fork covers all mounts in a single
@@ -1017,7 +1039,9 @@ local function sample_fs()
 	local mounts = {}
 	for key, path in pairs(FS_MOUNTS) do mounts[#mounts + 1] = path end
 
-	local p = io.popen('df -P ' .. table.concat(mounts, ' ') .. ' 2>/dev/null', 'r')
+	-- Time limit: see sample_zpool. A timed-out df prints nothing, so every
+	-- mount goes stale below.
+	local p = io.popen('timeout -k 1 5 df -P ' .. table.concat(mounts, ' ') .. ' 2>/dev/null', 'r')
 	if not p then return end
 	local out = p:read('*a') or ''
 	p:close()
@@ -1113,11 +1137,14 @@ local function sample_datasets()
 	if now - ds_last < DS_INTERVAL then return end
 	ds_last = now
 
-	local p = io.popen('zfs list -Hpo name,used,referenced,quota,refquota -r ' ..
+	-- Time limit: see sample_zpool.
+	local p = io.popen('timeout -k 1 5 zfs list -Hpo name,used,referenced,quota,refquota -r ' ..
 	                   ZPOOL_NAME .. ' 2>/dev/null', 'r')
-	if not p then return end          -- transient: keep last known values
-	local out = p:read('*a') or ''
-	p:close()
+	local out = ''
+	if p then
+		out = p:read('*a') or ''
+		p:close()
+	end
 
 	local byName = {}
 	for line in out:gmatch('[^\n]+') do
@@ -1133,10 +1160,15 @@ local function sample_datasets()
 		end
 	end
 
-	-- A totally failed/unparseable read keeps the previous values rather than
-	-- blanking every gauge at once -- one bad fork should not look like five
-	-- datasets vanishing.
-	if not next(byName) then return end
+	-- A totally failed read (no fork, no output, timeout, nothing parsable --
+	-- which includes a faulted or exported pool) keeps every gauge's last
+	-- percentage and allocation and greys its zone: value kept, colour grey,
+	-- as for a stale drive temperature. A dataset absent from an otherwise
+	-- good read is handled below (unknown, not provisioned).
+	if not next(byName) then
+		for _, d in ipairs(DATASETS) do ds_zone[d.key] = -1 end
+		return
+	end
 
 	for _, d in ipairs(DATASETS) do
 		local r = byName[d.ds]
@@ -1466,7 +1498,14 @@ end
 -- listening-port sets, one pass to build the active in/out lists against
 -- those sets -- three passes over an in-memory table, not three file reads.
 local function sample_conns()
-	parse_conn_whitelist()   -- re-read every tick so hand edits go live promptly
+	-- Re-read at most every GATE_INTERVAL, so a hand edit goes live within
+	-- 10 s. BUG-067a clamp as in sample_zpool.
+	local now = poll_now()
+	if now < GATE.whitelist then GATE.whitelist = now end
+	if now - GATE.whitelist >= GATE_INTERVAL then
+		GATE.whitelist = now
+		parse_conn_whitelist()
+	end
 
 	local raw = {}
 	for _, spec in ipairs(PROC_NET_FILES) do
@@ -1514,16 +1553,27 @@ end
 -- register read -- it never touches the drive and cannot wake or reset a
 -- spin-down timer (see SPIN-DOWN SAFETY in nas-feed-smart), so it is
 -- sampled every tick, not gated by HDD_INTERVAL/HDD_STANDBY_GATE.
-local diskio_prev    = {}   -- key -> { rd = sectors, wr = sectors, t = poll_now() }
+local diskio_prev    = {}   -- key -> { rd = sectors, wr = sectors, t = mono_now() }
 local pool_read_bps  = 0    -- bytes/s, NOT KB -- keeps sub-KB resolution so an
 local pool_write_bps = 0    -- idle pool doesn't floor to 0; lua_graph's -t flag
                              -- autoscales the graph ceiling to whatever's current,
                              -- same as diskiograph/cpugraph, so raw bytes here
                              -- read fine whether the pool is doing B/s or MB/s.
 
+-- Seconds since boot to 1/100 s, for a rate's divisor. os.time() is whole
+-- seconds, so on a 2 s tick a delta reads 1, 2 or 3 and one sample could be
+-- 2x or 0.67x the real rate. Unreadable or unparsable falls back to
+-- poll_now(). NAS_POLL_UPTIME (a file path) is the test seam.
+local function mono_now()
+	local line = read_line(os.getenv('NAS_POLL_UPTIME') or '/proc/uptime')
+	local t = line and tonumber(line:match('^(%d+%.?%d*)'))
+	return t or poll_now()
+end
+
 local function block_stat_path(key)
 	local dev = nodes[key]
-	return dev and ('/sys/block/' .. dev:match('([^/]+)$') .. '/stat')
+	return dev and ((os.getenv('NAS_SYS_BLOCK') or '/sys/block') .. '/' ..
+	                dev:match('([^/]+)$') .. '/stat')
 end
 
 -- /sys/block/<dev>/stat fields (space-padded, all whole numbers): reads
@@ -1531,7 +1581,7 @@ end
 -- writes merged, sectors written, ... -- sectors are always 512 bytes
 -- regardless of the drive's physical sector size (kernel convention).
 local function sample_diskio()
-	local now = poll_now()
+	local now = mono_now()
 	local rd_sum, wr_sum, dt = 0, 0, nil
 
 	for key in pairs(SPINNING) do
@@ -2196,6 +2246,13 @@ local function drv_read_state(path, prefix)
 end
 
 local function sample_drive_health()
+	-- At most every GATE_INTERVAL: the feeders write these files every 60 s.
+	-- BUG-067a clamp as in sample_zpool.
+	local now = poll_now()
+	if now < GATE.drive_health then GATE.drive_health = now end
+	if now - GATE.drive_health < GATE_INTERVAL then return end
+	GATE.drive_health = now
+
 	local smart_ok = drv_hb_fresh('smart')
 	local zpool_ok = drv_hb_fresh('zpool')
 	local smart = smart_ok and drv_read_state(DRV_SMART_STATE, nil) or nil
@@ -2462,7 +2519,7 @@ end
 -- silently takes an ${if_match} chain's first branch, which here is the grey
 -- arm, making a broken getter pixel-identical to a stale pool.
 function conky_zpool_zone()
-	if not zpool.seen then return -1 end
+	if not zpool.seen or zpool.stale then return -1 end
 	local p = zpool.pct
 	if type(p) ~= 'number' then return -1 end
 	local z = ZONES.pool

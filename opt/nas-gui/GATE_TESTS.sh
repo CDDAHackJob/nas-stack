@@ -9,7 +9,7 @@
 # never touched.
 here=$(cd "$(dirname "$0")" && pwd)
 exec python3 -I - "$here" <<'PY'
-import json, os, shutil, subprocess, sys, tempfile
+import json, os, shutil, subprocess, sys, tempfile, time
 
 here = sys.argv[1]
 top = os.path.normpath(os.path.join(here, "..", ".."))
@@ -30,7 +30,8 @@ def ok(cond, name):
 
 def setup():
     r = tempfile.mkdtemp(prefix="gate-tests.")
-    for d in ("var/lib/nas-conky/export", "run/nas-remote", "var/log/nas-remote"):
+    for d in ("var/lib/nas-conky/export", "run/nas-remote", "var/log/nas-remote",
+              "run/nas-demand/remote"):
         os.makedirs(os.path.join(r, d))
     for d in ("remote", "remote-tmp"):
         os.makedirs(os.path.join(r, "run/nas-spool", d), 0o700)
@@ -76,12 +77,16 @@ rc, o, e = gate(r, "get-all")
 want = b"".join(b"%s %d\n%s" % (n.encode(), len(d), d) for n, d in (
     ("export.json", b'{"written":1}'), ("panel.png", b"\x89PNG\x00\x01binary"),
     ("last-action.json", b'{"refused":{}}')))
-ok(rc == 0 and o == want and e == b"", "get-all stream")
+head, _, rest = o.partition(want)
+clk = rest.split(b"\n", 1)
+ok(rc == 0 and head == b"" and clk[0].startswith(b"clock ") and e == b""
+   and len(clk) == 2 and len(clk[1]) == int(clk[0][6:])
+   and abs(float(clk[1]) - time.time()) < 5, "get-all stream, then a clock frame")
 ok(gate(r, "get-export", 1001)[1] == b'{"written":1}', "get-export")
 ok(gate(r, "get-panel", 1002)[1] == b"\x89PNG\x00\x01binary", "get-panel")
 ok(gate(r, "get-last-action", 1003)[1] == b'{"refused":{}}', "get-last-action")
 os.remove(os.path.join(r, "var/lib/nas-conky/export/last-action.json"))
-ok(gate(r, "get-all", 1004)[1].endswith(b"last-action.json 0\n"), "get-all with no last action")
+ok(b"last-action.json 0\nclock " in gate(r, "get-all", 1004)[1], "get-all with no last action")
 rc, o, e = gate(r, "short-queue", 1005)
 ok(o == b"queued\n" and len(spool(r)) == 1, "button queued")
 ent = spool(r)[0]
@@ -179,13 +184,14 @@ def put_live(r, seq, extra=None):
 
 
 def gate_copy(edit):
-    """A scratch copy of the gate with one edit, beside a link to the
-    repo's allowlist.py (the gate loads ../lib/nas-stack/allowlist.py)."""
+    """A scratch copy of the gate with one edit, beside links to the
+    repo's shared modules (the gate loads ../lib/nas-stack/*.py)."""
     t = tempfile.mkdtemp(prefix="gate-copy.")
     os.makedirs(os.path.join(t, "usr/local/sbin"))
     os.makedirs(os.path.join(t, "usr/local/lib/nas-stack"))
-    os.symlink(os.path.join(top, "usr/local/lib/nas-stack/allowlist.py"),
-               os.path.join(t, "usr/local/lib/nas-stack/allowlist.py"))
+    for mod in ("allowlist.py", "demand.py"):
+        os.symlink(os.path.join(top, "usr/local/lib/nas-stack", mod),
+                   os.path.join(t, "usr/local/lib/nas-stack", mod))
     src = open(GATE).read()
     old, new = edit
     ok(src.count(old) == 1, "planted edit anchor: %r" % old)
@@ -194,10 +200,11 @@ def gate_copy(edit):
 
 
 class Watch:
-    def __init__(self, r, second, gate_path=GATE, clock=7000.0):
+    def __init__(self, r, second, gate_path=GATE, clock=7000.0, extra=None):
         env = {"NAS_GATE_TEST_ROOT": r, "NAS_GATE_TEST_CLOCK": str(clock),
                "NAS_GATE_TEST_SECOND": str(second), "SSH_ORIGINAL_COMMAND": "watch",
                "PATH": "/usr/bin:/bin"}
+        env.update(extra or {})
         self.p = subprocess.Popen([sys.executable, "-I", gate_path], env=env, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE)
         self.frames, self.raw, self.done = [], b"", False
@@ -335,6 +342,68 @@ for x in ws:
     x.stop()
 shutil.rmtree(t)
 shutil.rmtree(r)
+
+# ---- GUI demand: get-* words touch run/nas-demand/remote/seen, and create
+# wake when seen was absent or over 180 s old by the WALL clock (the fake
+# gate clock must not matter); watch touches once per 10 gate seconds
+r = setup()
+dem = os.path.join(r, "run/nas-demand/remote")
+seen, wake = os.path.join(dem, "seen"), os.path.join(dem, "wake")
+
+
+def rm(path):
+    """Remove if present (a control run against old code made nothing)."""
+    if os.path.exists(path):
+        os.remove(path)
+
+
+def age(path, at):
+    """Set path's mtime, creating it first if absent."""
+    open(path, "a").close()
+    os.utime(path, (at, at))
+
+
+gate(r, "get-export", 2000)
+ok(os.path.exists(seen) and os.path.exists(wake), "get-export: seen and wake created")
+rm(wake)
+now = time.time()
+age(seen, now - 60)
+gate(r, "get-all", 9e9)
+ok(time.time() - os.stat(seen).st_mtime < 5 and not os.path.exists(wake),
+   "get-all 60 s after seen (fake clock far ahead): seen touched, no wake")
+age(seen, now - 200)
+gate(r, "get-panel", 2001)
+ok(os.path.exists(wake), "get-panel 200 s after seen (fake clock barely moved): wake")
+rm(wake)
+age(seen, now - 200)
+gate(r, "scrub-queue", 2003)
+ok(not os.path.exists(wake), "a button word records no demand")
+shutil.rmtree(dem)
+ok(gate(r, "get-export", 2004)[1] == b'{"written":1}', "demand dir missing: get-export still answers")
+ok(state(r).get("faults") == {"demand": 1}, "failed record counted once: %s" % state(r).get("faults"))
+lines = summary(r)
+ok(any("gate faults in the last minute: demand=1" in l for l in lines), "summary faults line: %s" % lines)
+shutil.rmtree(r)
+
+
+def watch_touches(gate_path=GATE):
+    r = setup()
+    live_setup(r)
+    log = os.path.join(r, "touch.log")
+    w = Watch(r, 0.02, gate_path=gate_path, extra={"NAS_GATE_TEST_TOUCHLOG": log})
+    time.sleep(25 * 0.02 + 0.1)
+    w.stop()
+    n = len(open(log).read().splitlines()) if os.path.exists(log) else 0
+    shutil.rmtree(r)
+    return n
+
+
+n = watch_touches()
+ok(2 <= n <= 3, "watch of 25 gate seconds: %d demand records (2-3)" % n)
+t, g = gate_copy(("DEMAND_TOUCH = 10 ", "DEMAND_TOUCH = 10 ** 9 "))
+n = watch_touches(g)
+ok(n == 1, "control: stream touch interval removed, only the start records: %d" % n)
+shutil.rmtree(t)
 
 print("GATE_TESTS: %d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)

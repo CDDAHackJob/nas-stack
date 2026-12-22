@@ -1,6 +1,6 @@
 [Unit]
 Description=Headless X server for the USB status panel (DISPLAY=:1)
-Documentation=file:///usr/src/beadadrm-1.0/README.provenance
+Documentation=file:///usr/src/beadadrm-1.1/README.provenance
 # Deliberately headless: a real X server that owns card1 becomes a DRM master,
 # does modesets, and (on a non-active VT) periodically clears its framebuffer to
 # black -- which reaches the panel as flicker. Xvfb renders purely to memory.
