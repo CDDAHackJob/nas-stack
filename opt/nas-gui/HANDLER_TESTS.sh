@@ -455,6 +455,55 @@ ok(la.get("handed_off", {}).get("button") == "short-queue" and "failed" not in l
    "clean start: no failed flag (%s)" % la)
 shutil.rmtree(r)
 
+# ---- test pause: <pause>.reached appears only after the last scan, and
+# nothing is scanned while it holds. A FIFO at the counts lock blocks the
+# handler inside pass 1 (count_refusal opens it for the inexact word), so
+# a marker created before the scan is caught, not raced.
+def wait_for(cond, secs):
+    end = time.time() + secs
+    while time.time() < end:
+        if cond():
+            return True
+        time.sleep(0.05)
+    return cond()
+
+
+r = setup()
+pause = os.path.join(r, "pause")
+reached = pause + ".reached"
+spool = os.path.join(r, "run/nas-spool/remote")
+os.mkfifo(os.path.join(r, "run/nas-remote/handler-counts.lock"))
+put(r, "run/nas-spool/remote/a", "probe")
+put(r, "pause", "")
+e = dict(env(r, MON), NAS_REMOTE_TEST_PAUSE=pause)
+proc = subprocess.Popen([sys.executable, "-I", SCRIPT], env=e)
+rd = None
+try:
+    time.sleep(1)
+    ok(proc.poll() is None and not os.path.exists(reached),
+       "pause: blocked in pass 1, no marker yet (%s, %s)" % (proc.poll(), os.path.exists(reached)))
+    rd = os.open(os.path.join(r, "run/nas-remote/handler-counts.lock"), os.O_RDONLY | os.O_NONBLOCK)
+    got = wait_for(lambda: os.path.exists(reached), 10)
+    ok(got and os.listdir(spool) == [], "pause: marker after the last scan, spool drained (%s)" % got)
+    put(r, "run/nas-spool/remote/b", "probe")
+    os.remove(pause)
+    try:
+        rc = proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        rc = None
+    ok(rc == 0, "pause: released handler exits 0 (%s)" % rc)
+    ok(os.listdir(spool) == ["b"], "pause: nothing scanned while held: %s" % os.listdir(spool))
+    ok(not os.path.exists(reached), "pause: marker removed on release")
+    ok(readf(r, "run/nas-remote/handler-counts") == '{"unknown": 1}',
+       "pause: the block was pass 1's refusal count: %r" % readf(r, "run/nas-remote/handler-counts"))
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+    if rd is not None:
+        os.close(rd)
+    shutil.rmtree(r)
+
 print("HANDLER_TESTS: %d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)
 PY

@@ -36,7 +36,8 @@ commands are read from ROOT/cmd/<name> (ROOT/cmd/<name>.timeout simulates
 a timeout) and logged to ROOT/argv.log, and nothing is executed.
 NAS_REMOTE_NOW fakes the clock (local time follows TZ). NAS_REMOTE_TEST_PAUSE
 names a file: while it exists, the drain holds between its last directory
-scan and its exit (the mid-drain test).
+scan and its exit (the mid-drain test), with <file>.reached present for
+the length of the hold so the test knows the last scan is done.
 """
 
 import errno
@@ -592,10 +593,21 @@ def drain():
                 else:
                     handle(b, name)
         if total == 0:
-            if pause:
+            if pause and os.path.exists(pause):
                 # Test hook: hold between the last scan and the exit.
+                # <pause>.reached tells the test the last scan is done; a
+                # failed create still holds (the test then times out).
+                reached = pause + ".reached"
+                try:
+                    os.close(os.open(reached, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+                except OSError:
+                    pass
                 while os.path.exists(pause):
                     time.sleep(0.1)
+                try:
+                    os.remove(reached)
+                except OSError:
+                    pass
             return 0
     log("spools still not empty after %d passes" % DRAIN_PASSES)
     return 1
