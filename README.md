@@ -83,7 +83,7 @@
 
 <h2>Testing</h2>
 <p>
-  20 fixture suites, more than 1,400 checks. Most run the real scripts against
+  28 fixture suites, more than 1,800 checks. Most run the real scripts against
   fake versions of <code>zpool</code>, <code>smartctl</code>,
   <code>systemctl</code> and the clock, in a scratch directory. A new check
   counts only after it has been shown to fail on a deliberately broken copy of
@@ -93,10 +93,13 @@
 bash opt/nas-conky/SCRUB_TESTS.sh
 </pre>
 <p>
-  Two kinds are exceptions. <code>REPLACE_TESTS.sh</code> needs root: it
-  builds a throwaway file-backed ZFS pool (never the real one) to rehearse a
-  drive replacement. The <code>LIVE_*</code> scripts check the running system
-  and are meant to be run by hand on the box itself.
+  The suites are run as root on the box itself: some change file owners or
+  drop to an unprivileged user, and <code>DOCTOR_HINT_TESTS.sh</code> reads
+  the installed units and files. Two kinds go further.
+  <code>REPLACE_TESTS.sh</code> builds a throwaway file-backed ZFS pool (never
+  the real one) to rehearse a drive replacement.
+  <code>LIVE_CONKY_TEST.sh</code> and <code>LIVE_SPOOL_TEST.sh</code> check
+  the running system and are meant to be run by hand on the box itself.
 </p>
 
 <h2>Status display</h2>
@@ -147,7 +150,9 @@ tools/install
 </pre>
 <p>
   It copies each file to its path, keeping the file it replaces as
-  <code>&lt;file&gt;.bak.&lt;UTC date&gt;</code>, and does nothing else: reload
+  <code>&lt;file&gt;.bak.&lt;UTC date&gt;</code> (with <code>.disabled</code>
+  added under <code>/etc/logrotate.d</code>, so logrotate skips it), and does
+  nothing else: reload
   systemd, restart units and rebuild the driver by hand afterwards.
 </p>
 <p>

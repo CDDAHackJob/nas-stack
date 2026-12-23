@@ -165,6 +165,14 @@ C path /opt/nas-gui/export-allowlist       file
 C path /etc/nas-web/secret                 file
 C path /etc/ssh/sshd_remote_config         file
 C path /etc/ssh/remote/ssh_host_ed25519_key file
+C path /etc/logrotate.d/nas-health-events  file
+C path /etc/logrotate.d/nas-remote         file
+C path /etc/modprobe.d/beadadrm.conf       file
+C path /etc/modules-load.d/beada.conf      file
+C path /etc/systemd/system/nas-web.service.d/sandbox.conf file
+C path /etc/systemd/system/ssh.service.d/nas-runtime-dir.conf file
+C path /etc/X11/xorg.conf.d/10-no-autoaddgpu.conf file
+C path /usr/share/applications/nas-gui.desktop file
 # Empty until the first device is enrolled.
 C path /etc/ssh/nas-remote/authorized_keys exists
 

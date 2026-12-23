@@ -3,7 +3,10 @@
 
     tools/mkfont [FONT_DIR]       (default /usr/share/fonts/iosevka)
 
-Run by hand when the panel font changes; the output is committed. Takes
+Run by hand when the panel font changes; the output is committed, in the
+same commit as the new fonts' reviewed hashes in tools/scrub-binaries
+(decode each font and scan its tables first: tools/scrub cannot see
+inside woff2's compression). Takes
 face 0 ("Iosevka Term Slab", normal width) of SGr-IosevkaTermSlab-Regular.ttc
 and of -Bold.ttc, subsets each to U+0020-007E (the panel conf and poll.lua
 hold no other character), and writes opt/nas-gui/www/iosevka-nas-regular.woff2

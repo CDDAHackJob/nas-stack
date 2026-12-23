@@ -11,28 +11,23 @@
 #   2. Remove the run sentinel + success marker, and clear the persistent
 #      run-started key so the next run starts clean.
 #   3. Publish a fresh idle `maint-next` record (TIMER_PLAN.md Half 1
-#      Publisher / item 4). Was never listed here before 2026-08-04 even
-#      though the body always had the section -- header and body now agree.
+#      Publisher / item 4).
 #
-# The original item 1 -- "always restart hd-idle, then verify it came up,
-# sev 3 if not" -- was REMOVED 2026-08-04 along with hd-idle itself. The
-# pool drives now spin continuously, so there is no spin-down daemon to
-# restore and no failure mode to report. See plan-archive/HD_IDLE_REMOVAL_PLAN.md.
+# The pool drives spin continuously, so finalize has no spin-down daemon to
+# restore (plan-archive/HD_IDLE_REMOVAL_PLAN.md).
 #
 # Deliberately NOT run under `set -e` -- a failing command here must not
 # abort the script before it can report anything.
 #
 # TimeoutStopSec bounds this script. nas-maint.service explicitly sets
-# TimeoutStopSec=120 (NOT the 90s DefaultTimeoutStopUSec an earlier version
-# of this comment cited as "verified" -- BUG-032; the unit's override wins).
+# TimeoutStopSec=120, which overrides the 90s DefaultTimeoutStopUSec
+# (BUG-032).
 # The event is emitted BEFORE any retry, and there is no retry loop here at
 # all, deliberately: a naive retry loop risks SIGKILL mid-retry, losing the
 # event along with the process.
 
 set -u
 
-SYSTEMCTL="${NAS_SYSTEMCTL:-systemctl}"
-TIMEOUT_BIN="${NAS_TIMEOUT:-timeout}"
 TIMEDATECTL="${NAS_TIMEDATECTL:-timedatectl}"
 TIMESYNC_FILE="${NAS_TIMESYNC_FILE:-/run/systemd/timesync/synchronized}"
 
@@ -58,7 +53,6 @@ CURRENT_PHASE_FILE="$RUN_DIR/nas-maint.current-phase"
 # stale-active guard (rewrites idle the instant the service stops, every
 # case where the process actually terminates).
 MAINT_NEXT_FILE="$STATE_DIR/maint-next"
-DAY=86400
 
 PID_TAG="$$.$(date +%s%N 2>/dev/null || date +%s)"
 

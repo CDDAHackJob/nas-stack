@@ -318,11 +318,21 @@ def ups_gate():
     return {"armed": mode == "live", "cap": int(cap)}
 
 
+EVENTS_GEN_CACHE = EXPORT_CACHE + "/events-generations.json"
+
+
 def events_section():
     """The file set `nas-maint log` reads: archive and live log, each with
     its rotated generations (gzip past .1), duplicates dropped. A rotated
     generation that cannot be read (including a corrupt .gz: zlib.error
-    is not an OSError) is logged and skipped."""
+    is not an OSError) is logged and skipped.
+
+    Rotated generations change only when logrotate runs, so their text is
+    cached in EVENTS_GEN_CACHE keyed by name, size and mtime_ns; a matching
+    generation is not reopened. A generation that fails to read is never
+    cached. A missing, unreadable or malformed cache is rebuilt, and the
+    cache is rewritten only when it changed (the write fsyncs). The live
+    archive and log are always read."""
     import gzip
     import zlib
     d = os.path.dirname(p(HEALTH_LOG))
@@ -331,6 +341,14 @@ def events_section():
         names = os.listdir(d)
     except OSError:
         raise Unavailable("state dir unreadable")
+    try:
+        with open(p(EVENTS_GEN_CACHE), encoding="utf-8") as f:
+            old = json.load(f)
+        if not isinstance(old, dict):
+            old = None
+    except (OSError, ValueError):
+        old = None
+    new = {}
     for base in (os.path.basename(HEALTH_ARCHIVE), os.path.basename(HEALTH_LOG)):
         gens = []
         for n in names:
@@ -340,14 +358,27 @@ def events_section():
         for _, n in sorted(gens, reverse=True):
             full = os.path.join(d, n)
             try:
-                if n.endswith(".gz"):
+                st = os.stat(full)
+                key = [st.st_size, st.st_mtime_ns]
+                c = (old or {}).get(n)
+                if isinstance(c, dict) and c.get("key") == key and isinstance(c.get("text"), str):
+                    text = c["text"]
+                elif n.endswith(".gz"):
                     with gzip.open(full, "rt", encoding="utf-8", errors="replace") as f:
-                        texts.append(f.read())
+                        text = f.read()
                 else:
                     with open(full, encoding="utf-8", errors="replace") as f:
-                        texts.append(f.read())
+                        text = f.read()
             except (OSError, EOFError, zlib.error):
                 log("unreadable generation %s" % n)
+                continue
+            texts.append(text)
+            new[n] = {"key": key, "text": text}
+    if new != old:
+        try:
+            write_atomic(p(EVENTS_GEN_CACHE), json.dumps(new), 0o600)
+        except OSError as e:
+            log("events cache not written: %s" % e)
     found = False
     for path in (HEALTH_ARCHIVE, HEALTH_LOG):
         try:

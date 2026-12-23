@@ -205,6 +205,27 @@ for b, cmd in (("scrub-queue", ["/usr/local/bin/nas-maint", "run", "scrub"]),
 case("counter recent", text("var/lib/nas-remote/last-accepted", "%d\n" % (MON - 100)), "counter")
 case("counter missing", rm("var/lib/nas-remote/last-accepted"), "counter")
 case("counter garbage", text("var/lib/nas-remote/last-accepted", "x\n"), "counter")
+
+
+# The repo's tmpfiles lines for /var/lib/nas-remote seed a missing counter
+# file that the handler accepts. Only those lines go in the scratch conf:
+# the full nas-gui.conf names users the scratch root has no passwd for.
+def tmpfiles_seed(r):
+    os.remove(os.path.join(r, "var/lib/nas-remote/last-accepted"))
+    conf = os.path.join(r, "seed.conf")
+    lines = [l for l in open(os.path.join(top, "etc/tmpfiles.d/nas-gui.conf"), encoding="utf-8")
+             if l.split()[1:2] and l.split()[1].startswith("/var/lib/nas-remote")]
+    put(r, "seed.conf", "".join(lines))
+    subprocess.run(["systemd-tmpfiles", "--create", "--root=" + r, conf],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+
+
+r = setup()
+tmpfiles_seed(r)
+ok(readf(r, "var/lib/nas-remote/last-accepted") == "0", "tmpfiles seeds last-accepted as 0: %r"
+   % readf(r, "var/lib/nas-remote/last-accepted"))
+shutil.rmtree(r)
+case("counter seeded by tmpfiles", tmpfiles_seed, "allowed")
 case("ntp no", text("cmd/ntp", "no\n"), "ntp")
 case("ntp missing", rm("cmd/ntp"), "ntp")
 case("ntp timeout", timeout("ntp"), "ntp")
@@ -359,6 +380,10 @@ ok(os.listdir(sp) == [] and la == {}, "wrong-owner file dropped")
 shutil.rmtree(r)
 r, sp, la = spool_run(lambda r, sp: put(r, "run/nas-spool/remote/x", "short-queue" + " " * 30))
 ok(os.listdir(sp) == [] and la == {}, "oversized file dropped")
+# Dropped by the size gate, never read: a 31-byte wrong word would be read
+# and counted `unknown` (the inexact-word case below).
+c = readf(r, "run/nas-remote/handler-counts")
+ok(c is None or "unknown" not in json.loads(c), "oversized file never read: %s" % c)
 shutil.rmtree(r)
 r, sp, la = spool_run(lambda r, sp: put(r, "run/nas-spool/remote/x", "short-queue "))
 ok(os.listdir(sp) == [] and la == {}, "inexact word dropped")

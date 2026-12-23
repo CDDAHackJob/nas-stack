@@ -45,9 +45,13 @@ fixture() {
 smart_row() { printf '%s\t%s\t%s\tsig\t1785115706\t-\n' "$1" "$2" "${3:-0:0:0:0:0}" >> "$4/feed-smart.state"; }
 zpool_row() { printf 'dev:%s\t%s\t%s\n' "$1" "$2" "${3:-ONLINE:0:0:0}" >> "$4/feed-zpool.state"; }
 
-zones() {  # zones <state-dir> [disk-map] -> "z1 z2 ... z8 joined"
+zones() {  # zones <state-dir> [disk-map] -> "z1 z2 ... z8 joined", or ERROR
+  # A poll that throws anywhere prints its error and returns ERROR, so every
+  # check fails instead of reading zones a half-run poll left behind.
   NAS_STATE_DIR="$1" NAS_DISK_MAP="${2:-$MAP}" lua5.1 -e "
-    dofile('$POLL'); pcall(conky_poll)
+    dofile('$POLL')
+    local ok, err = pcall(conky_poll)
+    if not ok then io.stderr:write('conky_poll: ', tostring(err), '\n') print('ERROR') return end
     local t={} for i=1,8 do t[#t+1]=conky_drive_zone(i) end
     t[#t+1]=conky_drives_joined() print(table.concat(t,' '))"
 }
@@ -65,8 +69,12 @@ for i in 0 1 2 3 4 5 6 7; do smart_row "${IDS[$i]}" 0 "" "$D"; zpool_row "${IDS[
 smart_row "${IDS[0]}" 1 "" "$D"; zpool_row "${IDS[0]}" 0 "" "$D"   # 1,0 -> 1
 smart_row "${IDS[1]}" 0 "" "$D"; zpool_row "${IDS[1]}" 2 "" "$D"   # 0,2 -> 2
 smart_row "${IDS[2]}" 1 "" "$D"; zpool_row "${IDS[2]}" 3 "" "$D"   # 1,3 -> 3
-for i in 3 4 5 6 7; do smart_row "${IDS[$i]}" 0 "" "$D"; zpool_row "${IDS[$i]}" 0 "" "$D"; done
-check T2 "1 2 3 0 0 0 0 0 8" "$(zones "$D")" "max(smart,zfs) folding + clamp"
+smart_row "${IDS[3]}" 7 "" "$D"; zpool_row "${IDS[3]}" 0 "" "$D"   # 7 clamps to 3
+# -2 in BOTH files: a -2 beside a 0 reads 0 through max() with or without
+# the clamp, so only this pair reaches the lower clamp.
+smart_row "${IDS[4]}" -2 "" "$D"; zpool_row "${IDS[4]}" -2 "" "$D" # -2 clamps to 0
+for i in 5 6 7; do smart_row "${IDS[$i]}" 0 "" "$D"; zpool_row "${IDS[$i]}" 0 "" "$D"; done
+check T2 "1 2 3 3 0 0 0 0 8" "$(zones "$D")" "max(smart,zfs) folding + clamp"
 
 # ---------- T3: static realloc stays coloured (logsev 1, activesev 0) ----------
 D=$ROOT/t3; fixture "$D" 10 10

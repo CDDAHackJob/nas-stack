@@ -7,12 +7,14 @@
 # reader side, already deployed) consumes all three; this script never
 # touches poll.lua, nas-panel.conf, or EXPECTED_FEEDERS.
 #
-# SPIN-DOWN SAFETY (the whole reason this feeder exists and is careful):
-# the 8 pool HDDs park after 1800s idle via hd-idle. `smartctl -a` (or a bare
-# -H/-A) SPINS A PARKED DRIVE UP. Every single smartctl invocation in this
-# script MUST carry `-n standby` (CHECK POWER MODE): it reports a parked
-# drive (exit 2, output contains "STANDBY", no "Power mode" line -- verified
-# on this hardware 2026-07-17, all 8 drives currently parked) WITHOUT waking
+# SPIN-DOWN SAFETY: nothing on this box parks the pool HDDs on a schedule,
+# but a drive in standby for any reason (parked by hand with `smartctl -s
+# standby,now`, or after an odd resume) is never woken by this feeder.
+# `smartctl -a` (or a bare -H/-A) SPINS A PARKED DRIVE UP. Every single
+# smartctl invocation in this script MUST carry `-n standby` (CHECK POWER
+# MODE): it reports a parked drive (exit 2, output contains "STANDBY", no
+# "Power mode" line -- verified on this hardware 2026-07-17 with all 8
+# drives parked) WITHOUT waking
 # it, and only actually runs the requested health/attribute read when the
 # drive is already awake. One call (`smartctl -n standby -H -A -l selftest
 # <dev>`) serves as BOTH the gate and the read (health+attributes+self-test
@@ -622,9 +624,8 @@ function load_prev(file,    pline, n, pf0, nsub, a) {
 		# below keys on prev_has_ruc (the subfield COUNT), not on a nonzero
 		# prior -- a zeroed-but-present subfield is a valid prior of 0, so an
 		# unchanged 7 reads as a fresh 0 -> 7 climb on every single wake.
-		# With hd-idle parking these drives after 30 minutes that is the
-		# normal state of the pool, so the panel would sit red forever and
-		# re-fire on each cycle, which is exactly the unclearable-colour trap
+		# Any drive that parks and wakes repeatedly would keep the panel red
+		# and re-fire on each wake, which is exactly the unclearable-colour trap
 		# EVENTS_COUNTER_PLAN.md exists to prevent.
 		#
 		# Note this is the OPPOSITE failure from the one the equivalent bug
@@ -641,10 +642,9 @@ function load_prev(file,    pline, n, pf0, nsub, a) {
 		# row carrying a FABRICATED prior of 0, before any drive had been
 		# read even once. The next awake read of a drive carrying an
 		# inherited 187 would then score as a 0 -> N climb and fire a false
-		# sev 3. That is not hypothetical on this box -- hd-idle parks these
-		# drives after 30 minutes, so the first post-deploy cycle is normally
-		# all-SKIP, and a REPLACEMENT drive installed into a parked pool hits
-		# it on day one, which is exactly when its inherited 187 is unknown.
+		# sev 3. A REPLACEMENT drive whose first cycle is a SKIP (parked)
+		# hits it on day one, which is exactly when its inherited 187 is
+		# unknown.
 		# Omitting keeps the row at 4 subfields and the baseline intact.
 		rk = ((entity in prev_has_ruc) && prev_has_ruc[entity]) ? 1 : 0
 		ruf = rk ? (":" ru) : ""

@@ -18,11 +18,10 @@ Description=Nightly candidate window for the weekly NAS OS backup (script decide
 # 3-day early window applies only to forced runs), so a missed or
 # failed attempt gets a real retry chance. A Friday-only timer would
 # defeat that entirely -- if Friday's run failed, there'd be no next
-# opportunity until literally
-# next Friday, well past the 3-day late-tolerance. Firing nightly costs
-# nothing on the common no-op night (compute_owed is cheap date
-# arithmetic, no real I/O) -- the expensive work still only runs within
-# the narrow Friday-anchored window either way.
+# opportunity until next Friday, well past the 3-day late-tolerance.
+# Firing nightly costs nothing on the common no-op night (compute_owed
+# is cheap date arithmetic, no real I/O) -- the expensive work still
+# only runs within the narrow Friday-anchored window either way.
 OnCalendar=*-*-* 03:30:00
 Persistent=true
 AccuracySec=1min

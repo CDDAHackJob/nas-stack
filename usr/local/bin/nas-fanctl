@@ -6,11 +6,12 @@
 #
 # ISOLATION -- the governing constraint. This daemon knows about exactly two
 # things: fans, and the temperatures published in feed-smart.state. It has NO
-# awareness of the maintenance orchestrator, scrubs, self-tests, hd-idle, the
-# pool, or the events counter, and must never acquire any. It reads ONE file it
-# does not own (feed-smart.state) and writes ONE channel plus its own status
-# file. Every proposal to teach it about a maintenance window has been rejected
-# for the same reason: a scrub is not the only thing that heats drives.
+# awareness of the maintenance orchestrator, scrubs, self-tests, drive power
+# state, the pool, or the events counter, and must never acquire any. It
+# reads ONE file it does not own (feed-smart.state) and writes ONE channel
+# plus its own status file. Every proposal to teach it about a maintenance
+# window has been rejected for the same reason: a scrub is not the only
+# thing that heats drives.
 #
 # OWNERSHIP. fanctl owns pwm7 from boot to shutdown, in EVERY state it can be
 # in -- zone 0, all drives parked, blind, or bay at 50 C. Those are different
@@ -334,7 +335,7 @@ while :; do
 
 	# --- Assert ownership every cycle, never set-and-forget: the BIOS owns
 	# pwm7_enable at boot and an S3 resume can plausibly hand it back (trap 2,
-	# same class as the mpt2sas reset that defeats hd-idle re-parking). A
+	# same class as an mpt2sas reset reverting drive settings). A
 	# reverted channel also means the PWM value itself is no longer ours, so
 	# force a rewrite rather than trusting LAST_PWM.
 	WRITE_FAIL=0

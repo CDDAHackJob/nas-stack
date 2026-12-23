@@ -848,10 +848,16 @@
 
   render();
   fetchSnap(false);
-  setInterval(function () { fetchSnap(false); }, 60000);
+  // Snapshot: every 60 s while the page is visible (each fetch marks the
+  // GUI as watched, which keeps the fast export running), and at once when
+  // it becomes visible again.
+  setInterval(function () { if (document.visibilityState === 'visible') fetchSnap(false); }, 60000);
   setInterval(function () { checkPress(); renderStrip(); }, 15000);
   // Live view: every 2 s, only while it is shown and the page is visible.
   if (liveShown()) fetchLive();
   setInterval(function () { if (liveShown()) fetchLive(); }, 2000);
-  document.addEventListener('visibilitychange', function () { if (liveShown()) fetchLive(); });
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible') fetchSnap(false);
+    if (liveShown()) fetchLive();
+  });
 }());

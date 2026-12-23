@@ -523,6 +523,22 @@ hp.data(BASE)
 br.load(hp.port)
 ok("age unknown" in br.js(STRIP), "no served_at: strip says age unknown")
 
+# ---- a hidden page does not fetch (each fetch keeps the export running);
+# made visible again, it fetches at once.
+VIS = ("Object.defineProperty(document, 'visibilityState', {get: function () { return '%s'; },"
+       " configurable: true}); %s return 1")
+hp.data(BASE, clock=BASE["written"] + 30)
+br.load(hp.port)
+br.pump(2)
+br.js(VIS % ("hidden", "document.dispatchEvent(new Event('visibilitychange'));"))
+hp.clear()
+br.pump(65)
+ok(hp.argv().count("get-all") == 0, "hidden page: no fetch in 65 s: %s" % hp.argv())
+hp.clear()
+br.js(VIS % ("visible", "document.dispatchEvent(new Event('visibilitychange'));"))
+br.pump(5)
+ok(hp.argv().count("get-all") == 1, "made visible: one fetch at once: %s" % hp.argv())
+
 hp.stop()
 
 # ================================================================ live view

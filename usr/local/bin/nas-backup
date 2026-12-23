@@ -1597,14 +1597,11 @@ cmd_tier3_health() {
 # which /dev/sdX the drive enumerates as on a given plug-in, so unlike
 # tier3-health there's no device-path argument to get right first.
 #
-# Deliberately NEVER calls a bare `zpool import` (no -d, no pool name) --
-# a real bug caught 2026-08-04: that form scans every attached block
-# device's leading/trailing sectors for ZFS labels, including the 8
-# vault HDDs, so every run of this command hit the whole array regardless
-# of whether tier 3 itself was even connected. (At the time that also
-# woke the array from hd-idle's spin-down; hd-idle was removed later the
-# same day, but the pointless full-array scan is reason enough on its
-# own -- do not reintroduce the bare form.)
+# Deliberately NEVER calls a bare `zpool import` (no -d, no pool name):
+# that form scans every attached block device's leading/trailing sectors
+# for ZFS labels, including the 8 vault HDDs, so every run would hit the
+# whole array whether or not tier 3 is even connected. Do not reintroduce
+# the bare form.
 # `zpool export $TIER3_POOL` alone never touches other
 # devices -- if the pool isn't imported it just fails against ZFS's own
 # in-memory pool list ("no such pool"), no hardware probed either way --

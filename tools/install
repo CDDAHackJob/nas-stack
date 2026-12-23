@@ -11,7 +11,9 @@
 # The repo's usr/, etc/ and opt/ mirror the install paths. Each file whose
 # installed copy differs is installed (mode 0755 if it starts with #!,
 # else 0644, owner root); the file it replaces is kept first as
-# <file>.bak.<UTC date> (nas-doctor's undeclared-file pass skips those).
+# <file>.bak.<UTC date> (nas-doctor's undeclared-file pass skips those),
+# or <file>.bak.<UTC date>.disabled under /etc/logrotate.d, which reads
+# every file there except its taboo extensions (logrotate(8) tabooext).
 # Files equal to the installed copy are left alone.
 #
 # A file ending in .in is a template: it installs without the suffix, each
@@ -140,7 +142,11 @@ find usr etc opt -type f ! -path '*/__pycache__/*' ! -name '*.pyc' | sort | whil
 	echo "$dest"
 	[ "$dry" -eq 1 ] && continue
 	mkdir -p "$(dirname "$dest")"
-	[ -e "$dest" ] && cp -p "$dest" "$dest.bak.$stamp"
+	bak=$dest.bak.$stamp
+	case $rel in
+	etc/logrotate.d/*) bak=$bak.disabled ;;
+	esac
+	[ -e "$dest" ] && cp -p "$dest" "$bak"
 	install -o root -g root -m "$mode" "$src" "$dest.new.$$"
 	mv -f "$dest.new.$$" "$dest"
 done

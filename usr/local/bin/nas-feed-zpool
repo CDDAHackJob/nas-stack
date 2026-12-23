@@ -8,9 +8,8 @@
 # EXPECTED_FEEDERS.
 #
 # Read-only: only `zpool status` is invoked. No `zpool scrub`/`clear`/
-# `events -c`, no disk I/O -- safe at a fast cadence even with the pool HDDs
-# parked by hd-idle (see EVENTS_COUNTER_PLAN.md and the drive spin-down
-# notes).
+# `events -c`, no disk I/O -- safe at a fast cadence, and it never wakes a
+# parked drive (see EVENTS_COUNTER_PLAN.md).
 #
 # Feeder contract (EVENTS_COUNTER_PLAN.md, "Feeder contract summary"):
 #   1) source name = "zpool" (registered in poll.lua's EXPECTED_FEEDERS; not

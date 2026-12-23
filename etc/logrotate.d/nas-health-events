@@ -3,8 +3,8 @@
 # Rotates the ARCHIVE of acknowledged health-events lines, never the live
 # log (BUG-074). The live log /var/lib/nas-conky/health-events.log holds
 # every line poll.lua still counts, and only an operator ack may make one
-# stop counting; rotating it used to drop unacked events from the count
-# every Sunday. nas-maint's nightly archive step moves acked lines into
+# stop counting; rotating it would drop unacked events from the count.
+# nas-maint's nightly archive step moves acked lines into
 # health-events.archive under the log lock, and keeps the live log small by
 # itself (acked lines leave nightly; a long unacked backlog is condensed).
 #
@@ -13,9 +13,9 @@
 # copy-then-truncate gap can lose a line) is not needed. nocreate: the next
 # archive step creates the file when it has something to write.
 #
-# The live log's own rotated generations from before this change
-# (health-events.log.1 ... .8) are no longer touched by anything; they stay
-# readable through `nas-maint log`.
+# Rotated generations of the live log (health-events.log.1 ... .8), where
+# present, are not touched by anything; they stay readable through
+# `nas-maint log`.
 /var/lib/nas-conky/health-events.archive {
 	weekly
 	rotate 8

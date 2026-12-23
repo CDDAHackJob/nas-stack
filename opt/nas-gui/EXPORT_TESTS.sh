@@ -128,6 +128,12 @@ ok(d["maintenance"]["next_window"] > NOW and
 ok(d["health"]["summary"].endswith("rc 0") and d["health"]["rows"][0]["group"] == "zfs substrate",
    "doctor rows carry their group")
 ok(not any("wg" in k and isinstance(v, str) and v.endswith("=") for k, v in walk(d)), "no wg keys")
+# The fixture's public key text appears in no file the export writes,
+# under any key name.
+wgkey = open(os.path.join(FIX, "wg.txt"), encoding="utf-8").read().split()[0].encode()
+exp = os.path.join(r, SL, "export")
+leaks = [n for n in os.listdir(exp) if wgkey in open(os.path.join(exp, n), "rb").read()]
+ok(len(wgkey) == 44 and leaks == [], "wg public key text in no export file: %s" % leaks)
 names = [a[0] for a in argv(r)]
 shutil.rmtree(r)
 
@@ -306,6 +312,53 @@ except OSError:
 ok([x["msg"] for x in d.get("events", {}).get("lines", [])] == ["only-live"]
    and d["sources"]["events"]["ok"],
    "corrupt .gz: events from the readable files, source ok")
+GENC = os.path.join(r, SL, "export-cache/events-generations.json")
+ok(os.path.exists(GENC) and "health-events.log.2.gz" not in json.load(open(GENC)),
+   "corrupt .gz: a generation that fails to read is never cached")
+shutil.rmtree(r)
+
+# ---- events: rotated generations are read from the cache while their
+# name, size and mtime_ns are unchanged
+def msgs_fast(r):
+    run(r, "fast")
+    return sorted(x["msg"] for x in
+                  json.load(open(os.path.join(r, SL, "export/export.json")))["events"]["lines"])
+
+
+r = setup()
+GENC = os.path.join(r, SL, "export-cache/events-generations.json")
+gen = os.path.join(r, SL, "health-events.archive.1")
+put(r, SL + "/health-events.archive", "")
+put(r, SL + "/health-events.log", "%d.1\t3\tsmart\tonly-live\n" % (NOW - 100))
+put(r, SL + "/health-events.archive.1", "%d.1\t1\tmaint\tonly-gen1\n" % (NOW - 900))
+first = msgs_fast(r)
+ok(first == ["only-gen1", "only-live"], "rotated generation read: %s" % first)
+def cstat(path):
+    try:
+        return os.stat(path)
+    except OSError:
+        return None
+
+
+ok(cstat(GENC) is not None and oct(cstat(GENC).st_mode & 0o777) == "0o600", "generation cache 0600")
+c_ns = cstat(GENC) and cstat(GENC).st_mtime_ns
+ok(msgs_fast(r) == first, "second run, logs untouched: same events")
+ok(c_ns and cstat(GENC).st_mtime_ns == c_ns, "second run, logs untouched: cache not rewritten")
+# Same size and mtime_ns (touch -r from the saved times), garbage bytes.
+st = os.stat(gen)
+put(r, SL + "/health-events.archive.1", "x" * st.st_size)
+os.utime(gen, ns=(st.st_atime_ns, st.st_mtime_ns))
+ok(msgs_fast(r) == first, "unchanged key: the generation comes from the cache")
+os.utime(gen, ns=(st.st_atime_ns, st.st_mtime_ns + 1000000000))
+ok(msgs_fast(r) == ["only-live"], "new mtime: the generation is read again")
+put(r, SL + "/export-cache/events-generations.json", "{not json")
+put(r, SL + "/health-events.archive.1", "%d.1\t1\tmaint\tonly-gen1\n" % (NOW - 900))
+got = msgs_fast(r)
+try:
+    rebuilt = isinstance(json.load(open(GENC)), dict)
+except ValueError:
+    rebuilt = False
+ok(got == first and rebuilt, "corrupt cache file: rebuilt, events read from the logs")
 shutil.rmtree(r)
 
 # ---- a failed slow-job poll read shows on the Drives source, not hidden

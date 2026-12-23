@@ -26,6 +26,22 @@ export NAS_DENY_LIST=$R/deny
 
 base() { rm -rf "$R/t"; mkdir -p "$R/t/usr/local/bin"; printf '#!/bin/sh\necho clean\n' > "$R/t/usr/local/bin/nas-x"; }
 run_tree() { "$SCRUB" tree "$R/t" >/dev/null 2>&1; echo $?; }
+# listbin PATH: add the tree file's reviewed hash to the tree's own list.
+listbin() {
+	mkdir -p "$R/t/tools"
+	printf '%s  %s\n' "$(sha256sum < "$R/t/$1" | cut -d' ' -f1)" "$1" >> "$R/t/tools/scrub-binaries"
+}
+# png_ztxt FILE VALUE: a PNG whose zTXt chunk holds VALUE, compressed.
+png_ztxt() {
+	python3 -I -c '
+import struct, sys, zlib
+def chunk(t, d):
+    return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0)
+z = b"Comment\x00\x00" + zlib.compress(sys.argv[2].encode())
+open(sys.argv[1], "wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"zTXt", z)
+    + chunk(b"IDAT", zlib.compress(b"\x00\x00")) + chunk(b"IEND", b""))' "$1" "$2"
+}
 
 echo "tree mode"
 base; check S1 0 "$(run_tree)" "clean tree passes"
@@ -35,7 +51,10 @@ base; echo '# adapter and Canada' >> "$R/t/usr/local/bin/nas-x"; check S4 0 "$(r
 base; echo 'ID=ata-MODEL-1ZD101_ZZTEST01' >> "$R/t/usr/local/bin/nas-x"; check S5 1 "$(run_tree)" "serial inside a by-id name reported"
 base; echo '# runs on EXAMPLEHOST' >> "$R/t/usr/local/bin/nas-x"; check S6 1 "$(run_tree)" "hostname reported, case ignored"
 base; touch "$R/t/usr/local/bin/keys-ada"; check S7 1 "$(run_tree)" "deny value in a path name reported"
-base; printf '\x89PNG\x00\x01ZZTEST01\x00' > "$R/t/usr/local/bin/img.png"; check S8 1 "$(run_tree)" "serial inside a binary file reported"
+# The binary's hash is listed, so only the content grep can make S8 fail.
+base; printf '\x89PNG\x00\x01ZZTEST01\x00' > "$R/t/usr/local/bin/img.png"; listbin usr/local/bin/img.png
+out=$("$SCRUB" tree "$R/t" 2>&1); case $out in *'entry 2 (sub) in ./usr/local/bin/img.png'*) r=1 ;; *) r=0 ;; esac
+check S8 1 "$r" "serial inside a (listed) binary file reported"
 base; NAS_DENY_LIST=$R/missing "$SCRUB" tree "$R/t" >/dev/null 2>&1; check S9 2 $? "missing deny list refuses"
 base; printf 'bogus:x\n' > "$R/baddeny"; NAS_DENY_LIST=$R/baddeny "$SCRUB" tree "$R/t" >/dev/null 2>&1; check S10 2 $? "unknown entry kind refuses"
 base; echo 'peer=10.99.0.1' >> "$R/t/usr/local/bin/nas-x"; out=$("$SCRUB" tree "$R/t" 2>&1)
@@ -50,6 +69,31 @@ base; ln -s /etc/hostname "$R/t/usr/local/bin/link"; check S14 1 "$(run_tree)" "
 # so none can be committed or mirrored.
 base; mkdir -p "$R/t/.git/logs"; echo 'x examplehost' > "$R/t/.git/logs/HEAD"
 check S15 0 "$(run_tree)" "a checkout's own .git is skipped"
+
+echo "binaries and unreadable files"
+base; printf 'BIN\x00clean\x00' > "$R/t/usr/local/bin/b.dat"; listbin usr/local/bin/b.dat
+check B1 0 "$(run_tree)" "a listed binary passes"
+printf 'X' >> "$R/t/usr/local/bin/b.dat"; check B2 1 "$(run_tree)" "the same binary with one byte changed refuses"
+base; printf 'BIN\x00clean\x00' > "$R/t/usr/local/bin/b.dat"
+out=$("$SCRUB" tree "$R/t" 2>&1); case $out in *'binary usr/local/bin/b.dat not reviewed'*) r=1 ;; *) r=0 ;; esac
+check B3 1 "$r" "an unlisted binary refuses with the not-reviewed line"
+# The known limit: compressed text is invisible to the grep, which is what
+# the human review before listing exists for. A listed PNG passes.
+base; png_ztxt "$R/t/usr/local/bin/z.png" "id ZZTEST01"; listbin usr/local/bin/z.png
+check B4 0 "$(run_tree)" "listed PNG with a deny value in zTXt passes (documented limit)"
+base; mkdir -p "$R/t/usr/local/bin/__pycache__"
+printf 'PYC\x00\x00' > "$R/t/usr/local/bin/__pycache__/x.cpython-311.pyc"; printf 'PYC\x00' > "$R/t/y.pyc"
+check B6 0 "$(run_tree)" "bytecode a test run leaves (never committed) needs no review"
+printf 'PYC\x00ZZTEST01\x00' > "$R/t/y.pyc"; check B7 1 "$(run_tree)" "but its contents are still grepped"
+# Root reads a mode-000 file, so a plain user runs this case.
+base; echo 'x' > "$R/t/usr/local/bin/locked"; chmod 000 "$R/t/usr/local/bin/locked"
+cp "$SCRUB" "$R/scrub-copy"   # the checkout may sit under a 0700 home
+chmod 755 "$R" "$R/scrub-copy"; chmod -R a+rX "$R/t" "$R/deny" "$R/deny.identity" 2>/dev/null
+chmod 000 "$R/t/usr/local/bin/locked"
+out=$(setpriv --reuid=65534 --regid=65534 --clear-groups "$R/scrub-copy" tree "$R/t" 2>&1); rc=$?
+case $out in *'unreadable ./usr/local/bin/locked'*) ;; *) rc="$rc, no unreadable line" ;; esac
+check B5 1 "$rc" "an unreadable file refuses (run as uid 65534)"
+chmod 700 "$R"
 
 echo "git modes"
 G=$R/g
@@ -86,7 +130,32 @@ git rm -q --cached lnk; rm lnk
 printf '#!/bin/sh\necho hi\n' > s.sh; git add s.sh; git update-index --chmod=-x s.sh
 git commit -q -m "script" 2>/dev/null; check G14 1 $? "staged script without its executable bit refused"
 git update-index --chmod=+x s.sh; git commit -q -m "script" 2>/dev/null; check G15 0 $? "same script with its executable bit accepted"
+# Index and commit modes read the list from what they scan.
+printf 'BIN\x00clean\x00' > b.dat; git add b.dat; git commit -q -m "binary" 2>/dev/null
+check G16 1 $? "a staged binary without its reviewed hash refused by pre-commit"
+printf '%s  b.dat\n' "$(sha256sum < b.dat | cut -d' ' -f1)" > tools/scrub-binaries
+git add tools/scrub-binaries b.dat; git commit -q -m "binary" 2>/dev/null
+check G17 0 $? "the same binary with its hash staged accepted"
+binc=$(git rev-parse HEAD)
+"$SCRUB" commit "$binc" >/dev/null 2>&1; check G18 0 $? "commit mode reads the list from that commit"
+git commit -q --allow-empty --no-verify -m "no-op"
+git rm -q --cached tools/scrub-binaries; git commit -q --no-verify -m "drop list"
+"$SCRUB" commit "$(git rev-parse HEAD)" >/dev/null 2>&1; check G19 1 $? "a commit whose list lacks the binary refuses"
+git show "$binc:tools/scrub-binaries" > tools/scrub-binaries; git add tools/scrub-binaries
+git commit -q --no-verify -m "list back"
 good=$(git rev-parse HEAD)
+# A git failure is a refusal (exit 2), never a pass: corrupt one object.
+# --no-hardlinks: the clone's loose objects are its own copies, so the
+# corruption never reaches $G, which the cases below still use.
+CG=$R/cg; git clone -q --no-hardlinks "$G" "$CG" 2>/dev/null
+obj=$(cd "$CG" && git rev-parse HEAD:a)
+f=$CG/.git/objects/$(printf %s "$obj" | cut -c1-2)/$(printf %s "$obj" | cut -c3-)
+rc=none
+if [ -f "$f" ]; then
+	chmod u+w "$f"; printf 'garbage' > "$f"
+	(cd "$CG" && "$SCRUB" index >/dev/null 2>&1); rc=$?
+fi
+check G20 2 "$rc" "a corrupt object makes index mode exit 2"
 rm "$R/deny.identity"
 "$SCRUB" commit "$good" >/dev/null 2>&1; check G10 2 $? "missing identity file refuses"
 

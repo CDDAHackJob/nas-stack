@@ -23,7 +23,15 @@
 #
 # Hits are reported by entry number, never by value, so the output can be
 # pasted anywhere. Exit 0 clean, 1 hits, 2 cannot run (missing deny list or
-# identity, bad usage): a hook treats every nonzero exit as a refusal.
+# identity, bad usage, a git or read failure): a hook treats every nonzero
+# exit as a refusal.
+#
+# Binary files: text stored compressed (woff2, PNG zTXt, gzip) is invisible
+# to a byte grep, so every binary file (a NUL in its first 8000 bytes, git's
+# own test) must be listed, by path and sha256, in tools/scrub-binaries
+# (`<sha256>  <path>` lines) after a human review. Each mode reads that list
+# from what it scans: tree from DIR, index from the index, commit from that
+# commit, so a commit adding a binary must carry its reviewed hash.
 
 set -u
 me=scrub
@@ -61,6 +69,29 @@ entries() {
 		echo "$me: deny list $deny has no entries -- refusing" >&2
 		exit 2
 	fi
+}
+
+# isbin: 0 when stdin's first 8000 bytes hold a NUL.
+isbin() { head -c 8000 | od -An -tx1 -v | grep -q ' 00'; }
+
+# reviewed LIST: stdin holds "SHA256 PATH" per binary found; each must be on
+# LIST exactly as "SHA256  PATH". Read from a file, never a pipe, so hit()
+# counts in this shell.
+reviewed() {
+	while read -r s p; do
+		grep -qxF -- "$s  $p" "$1" 2>/dev/null ||
+			hit "binary $p not reviewed: inspect it, then add its hash to tools/scrub-binaries"
+	done
+}
+
+# ggrep ARGS: git grep -l, refusing (exit 2) on anything but match/no match.
+ggrep() {
+	_o=$(git grep -l "$@" 2>/dev/null); _rc=$?
+	if [ "$_rc" -gt 1 ]; then
+		echo "$me: git grep failed (exit $_rc) -- refusing" >&2
+		exit 2
+	fi
+	printf '%s' "$_o"
 }
 
 # opts KIND: grep flags for the kind.
@@ -102,8 +133,13 @@ tree)
 	[ -d "$dir" ] || { echo "usage: $me tree DIR" >&2; exit 2; }
 	list=$(entries) || exit 2
 	tmp=$(mktemp) || exit 2
-	trap 'rm -f "$tmp"' EXIT
+	trap 'rm -f "$tmp" "$tmp.b"' EXIT
 	printf '%s\n' "$list" > "$tmp"
+	# grep -r skips a file it cannot read, so an unreadable file would pass
+	# unscanned: refuse it.
+	for f in $(cd "$dir" && find . -path ./.git -prune -o ! -readable -print); do
+		hit "unreadable $f: cannot be scanned"
+	done
 	# A checkout's own .git (reflogs, config) is never pushed or
 	# mirrored, so it is skipped: commit and tag mode cover history.
 	while read -r n k v; do
@@ -117,17 +153,25 @@ tree)
 	for f in $(cd "$dir" && find . -path ./.git -prune -o -type l -print); do
 		hit "symlink $f: the repo holds none (a link's target is never scanned)"
 	done
+	# Bytecode a test run leaves in a checkout (.gitignore; tools/install
+	# never installs it) is never committed, so it needs no review.
+	(cd "$dir" && find . -path ./.git -prune -o -path '*/__pycache__' -prune -o \
+		-type f ! -name '*.pyc' -readable -print) | while read -r f; do
+		isbin < "$dir/$f" &&
+			printf '%s %s\n' "$(sha256sum < "$dir/$f" | cut -d' ' -f1)" "${f#./}"
+	done > "$tmp.b"
+	reviewed "$dir/tools/scrub-binaries" < "$tmp.b"
 	;;
 index)
 	git rev-parse --git-dir >/dev/null 2>&1 || { echo "$me: not in a git repo" >&2; exit 2; }
 	list=$(entries) || exit 2
 	tmp=$(mktemp) || exit 2
-	trap 'rm -f "$tmp"' EXIT
+	trap 'rm -f "$tmp" "$tmp.b" "$tmp.l"' EXIT
 	printf '%s\n' "$list" > "$tmp"
 	while read -r n k v; do
 		[ -n "$n" ] || continue
 		# shellcheck disable=SC2046
-		files=$(git grep --cached -l $(opts "$k") -e "$v" 2>/dev/null)
+		files=$(ggrep --cached $(opts "$k") -e "$v") || exit 2
 		for f in $files; do hit "entry $n ($k) in staged $f"; done
 		git ls-files --cached | names_match "$k" "$v" &&
 			hit "entry $n ($k) in a staged path name"
@@ -141,6 +185,12 @@ index)
 		[ "$(git show ":$f" | head -c 2)" = '#!' ] &&
 			hit "staged script $f lacks its executable bit (git update-index --chmod=+x $f)"
 	done
+	git ls-files -s | awk '$1 != "120000" && $1 != "160000" { print $2, $4 }' | while read -r b f; do
+		git cat-file blob "$b" | isbin &&
+			printf '%s %s\n' "$(git cat-file blob "$b" | sha256sum | cut -d' ' -f1)" "$f"
+	done > "$tmp.b"
+	git show ":tools/scrub-binaries" > "$tmp.l" 2>/dev/null || : > "$tmp.l"
+	reviewed "$tmp.l" < "$tmp.b"
 	an=$(git var GIT_AUTHOR_IDENT | sed 's/ <.*//')
 	ae=$(git var GIT_AUTHOR_IDENT | sed 's/.*<\(.*\)>.*/\1/')
 	cn=$(git var GIT_COMMITTER_IDENT | sed 's/ <.*//')
@@ -154,13 +204,13 @@ commit)
 		{ echo "usage: $me commit SHA" >&2; exit 2; }
 	list=$(entries) || exit 2
 	tmp=$(mktemp) || exit 2
-	trap 'rm -f "$tmp"' EXIT
+	trap 'rm -f "$tmp" "$tmp.x" "$tmp.b" "$tmp.l"' EXIT
 	printf '%s\n' "$list" > "$tmp"
 	short=$(git rev-parse --short "$sha")
 	while read -r n k v; do
 		[ -n "$n" ] || continue
 		# shellcheck disable=SC2046
-		files=$(git grep -l $(opts "$k") -e "$v" "$sha" 2>/dev/null)
+		files=$(ggrep $(opts "$k") -e "$v" "$sha") || exit 2
 		for f in $files; do hit "entry $n ($k) in commit $short file ${f#*:}"; done
 		git ls-tree -r --name-only "$sha" | names_match "$k" "$v" &&
 			hit "entry $n ($k) in a path name of commit $short"
@@ -176,6 +226,12 @@ commit)
 			hit "script $f in commit $short lacks its executable bit"
 	done < "$tmp.x"
 	rm -f "$tmp.x"
+	git ls-tree -r "$sha" | awk '$1 != "120000" && $2 == "blob" { print $3, $4 }' | while read -r b f; do
+		git cat-file blob "$b" | isbin &&
+			printf '%s %s\n' "$(git cat-file blob "$b" | sha256sum | cut -d' ' -f1)" "$f"
+	done > "$tmp.b"
+	git show "$sha:tools/scrub-binaries" > "$tmp.l" 2>/dev/null || : > "$tmp.l"
+	reviewed "$tmp.l" < "$tmp.b"
 	check_identity "commit $short author" \
 		"$(git log -1 --format=%an "$sha")" "$(git log -1 --format=%ae "$sha")"
 	check_identity "commit $short committer" \

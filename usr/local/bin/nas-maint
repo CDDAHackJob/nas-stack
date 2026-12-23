@@ -1564,10 +1564,8 @@ beat_heartbeat() {
 # ---------------------------------------------------------------------
 # Watchdog ping for the long-running wait loops (steps 3 & 5).
 #
-# There is no spin-down pause here any more: hd-idle was removed 2026-08-04
-# and the pool drives now spin continuously, so nothing can park a drive out
-# from under a self-test and no pause/re-assert is needed. See
-# plan-archive/HD_IDLE_REMOVAL_PLAN.md.
+# No spin-down pause: the pool drives spin continuously, so nothing parks
+# a drive out from under a self-test (plan-archive/HD_IDLE_REMOVAL_PLAN.md).
 # ---------------------------------------------------------------------
 
 notify_watchdog() { $SYSTEMD_NOTIFY WATCHDOG=1 2>/dev/null; }

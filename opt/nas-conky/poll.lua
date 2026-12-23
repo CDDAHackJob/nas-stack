@@ -25,24 +25,22 @@
   picked up without a restart.  NVMe drives resolve by by-id name.
 
 
-  DRIVE POWER STATE -- there is NO spin-down on this box any more
-  --------------------------------------------------------------
-  hd-idle was REMOVED 2026-08-04 (see plan-archive/HD_IDLE_REMOVAL_PLAN.md).  The 8 pool HDDs
-  now spin continuously.  APM is unavailable on these drives and ZFS does not
-  idle disks, so hd-idle was the ONLY spin-down path -- with it gone, nothing
-  parks a drive.  HDD_STANDBY_GATE is therefore false: the CHECK POWER MODE
-  probe it performed can no longer find a parked disk, so it was pure cost
-  (8 smartctl forks per HDD_INTERVAL).
+  DRIVE POWER STATE -- there is NO spin-down on this box
+  ------------------------------------------------------
+  The 8 pool HDDs spin continuously.  No spin-down daemon runs, APM is
+  unavailable on these drives and ZFS does not idle disks, so nothing parks a
+  drive (plan-archive/HD_IDLE_REMOVAL_PLAN.md).  HDD_STANDBY_GATE is therefore
+  false: its CHECK POWER MODE probe cannot find a parked disk, so it would be
+  pure cost (8 smartctl forks per HDD_INTERVAL).
 
-  Why the drives are no longer parked, in one line: spin-down was costing the
-  DETECTION layer more than it saved.  It forced nas-maint to stop/restart a
-  second uncoordinated actuator around every self-test, hid ~1/3 of real spin
-  cycles from its own log, and its 52-67 s cold-wake latency blew two `timeout`
-  wrappers -- producing a false sev-2 on the shared annunciator and a failed
-  pool-health feeder on 2026-08-04.  Measured wear was never the constraint
-  (~0.6 spin cycles/drive/day quiet, decades of headroom).
+  Why the drives are not parked: spin-down costs the DETECTION layer more than
+  it saves.  It makes nas-maint coordinate a second actuator around every
+  self-test, hides about a third of real spin cycles from its own log, and its
+  52-67 s cold-wake latency exceeds the `timeout` wrappers around the feeders'
+  reads (a false sev-2 and a failed pool-health feeder, measured 2026-08-04).
+  Wear is not the constraint (~0.6 spin cycles/drive/day quiet).
 
-  WHAT STILL MATTERS HERE, unchanged by the removal:
+  WHAT STILL MATTERS HERE:
 
     * `smartctl -a` genuinely spins a standby drive up.  This file replaces it
       with `smartctl -n standby`.  Do not reintroduce `-a` -- a drive can still
@@ -415,11 +413,10 @@ local GATE = { whitelist = -1e9, drive_health = -1e9 }
 -- not needed for spin-down safety.  Set false to drop the forks and show the
 -- last (frozen) temperature for sleeping drives instead.
 --
--- FALSE since 2026-08-04: hd-idle was removed and nothing parks these drives,
--- so the probe can never find a sleeping disk -- it was 8 forks / 30 s to
--- answer a question with one possible answer.  The gate CODE is retained (a
--- drive can still be parked by hand with `smartctl -s standby,now`); flip this
--- back to true if spin-down ever returns.  See plan-archive/HD_IDLE_REMOVAL_PLAN.md.
+-- FALSE: nothing parks these drives, so the probe cannot find a sleeping disk
+-- (8 forks / 30 s for one possible answer).  The gate CODE is kept (a drive
+-- can be parked by hand with `smartctl -s standby,now`); set this true if
+-- spin-down is ever added.  See plan-archive/HD_IDLE_REMOVAL_PLAN.md.
 local HDD_STANDBY_GATE = false
 
 -- Last-known disk temps are cached here across service restarts, so a restart
@@ -2658,11 +2655,10 @@ function conky_maint_next_body()  return maint_next_body  end
 -- Draws a 5-blade swept-aerofoil axial fan with cairo in the free space below
 -- the maintenance timer, coloured by the zone nas-fanctl publishes.
 --
--- nas-fanctl DOES NOT EXIST YET, so this renders GREY (service down) and
--- will keep doing so until the daemon lands. That is the correct reading, not
--- a bug -- nothing is controlling pwm7, so nothing should claim to be. This
--- half is read-only: it reads one file under /run and writes nothing, touches
--- no hardware and no state directory.
+-- With nas-fanctl down or its status file missing, this renders GREY: nothing
+-- is controlling pwm7, so nothing should claim to be. This half is
+-- read-only: it reads one file under /run and writes nothing, touches no
+-- hardware and no state directory.
 --
 -- Geometry is variant T7 of a set of rendered candidates, then tuned by eye.
 -- Placement: move FAN_X / FAN_Y, resize with FAN_SIZE -- but note

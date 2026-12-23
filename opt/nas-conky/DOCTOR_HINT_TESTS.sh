@@ -80,11 +80,13 @@ trim() { sed 's/^ *//'; }
 nfail() { sed -n 's/^[0-9][0-9]* OK  \([0-9][0-9]*\) FAIL.*/\1/p' "$R/out"; }
 
 # ---------- D1: clock states ----------
-base; CLOCK_ANSWER=yes run
+# D1c compares against the synced run just before (the D7b pattern): the
+# real box may already have FAILs, so the exit code alone cannot fail.
+base; CLOCK_ANSWER=yes run; clean=$(nfail)
 check D1 1 "$(has 'clock                                      NTP-synchronized')" "synced clock reads OK"
 CLOCK_ANSWER=no run
 check D1b 1 "$(line ' clock ' | grep -c '^  FAIL .*NOT NTP-synchronized')" "unsynced clock is a FAIL"
-check D1c 1 "$(cat "$R/rc")" "and the run exits 1"
+check D1c "$((${clean:-0} + 1))" "$(nfail)" "and counts as exactly one more FAIL"
 CLOCK_ANSWER='' run
 check D1d 1 "$(line ' clock ' | grep -c '^  UNKNOWN .*timedatectl unreadable')" "unreadable clock is UNKNOWN"
 touch -d '2026-12-21 12:11' "$R/timesync"
@@ -144,7 +146,6 @@ copy_with 'hb:@smart=nas-events-smart.service' 'hb:@smart=nas-nonesuch.service' 
 run
 check D7 1 "$(line 'manifest:smart' | grep -c 'links nas-nonesuch.service, which group B does not declare')" "typo'd unit is a manifest error"
 check D7b "$((${clean:-0} + 1))" "$(nfail)" "and counts as exactly one more FAIL"
-check D7c 1 "$(cat "$R/rc")" "and the run exits 1"
 
 # ---------- D8: control group ----------
 base; run
@@ -230,6 +231,20 @@ NAS_DOCTOR_JOURNAL=kjournal run
 check D10h 1 "$(line 'panel USB transfers' | grep -c '^  FAIL .*3 transfer errors in the last 15 min')" \
   "driver 1.1 line forms (no [drm:...] prefix) are all caught"
 rm -f "$R/klog"
+
+# ---------- D11: installed config files outside the units ----------
+base; run
+n=0
+for p in /etc/logrotate.d/nas-health-events /etc/logrotate.d/nas-remote \
+  /etc/modprobe.d/beadadrm.conf /etc/modules-load.d/beada.conf \
+  /etc/systemd/system/nas-web.service.d/sandbox.conf \
+  /etc/systemd/system/ssh.service.d/nas-runtime-dir.conf \
+  /etc/X11/xorg.conf.d/10-no-autoaddgpu.conf /usr/share/applications/nas-gui.desktop; do
+  n=$((n + $(line "$p" | grep -c '^  OK ')))
+done
+check D11 8 "$n" "each installed config file has an OK row"
+base; copy_with /etc/X11/xorg.conf.d/10-no-autoaddgpu.conf "$R/no-such-xorg.conf" 1; run
+check D11b 1 "$(line "$R/no-such-xorg.conf" | grep -c '^  FAIL ')" "a missing one is a FAIL"
 
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -9,6 +9,6 @@ After=zfs-import.target time-sync.target
 [Service]
 Type=oneshot
 # Read-only: only `zpool status` (see nas-feed-zpool). Needs root for
-# consistency with the other nas-* units and the future smart feeder, which
-# does need root for smartctl.
+# consistency with the other nas-* units and the smart feeder
+# (nas-feed-smart), which does need root for smartctl.
 ExecStart=/usr/local/bin/nas-feed-zpool
