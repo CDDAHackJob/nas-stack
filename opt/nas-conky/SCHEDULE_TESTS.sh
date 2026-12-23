@@ -1,7 +1,7 @@
 #!/bin/bash
 # SCHEDULE_TESTS.sh -- nas-maint's owed computation: the hazard-3 drive
-# count gate against suspend and skip, the per-anchor retry cap, and
-# `status`'s two owed lines.
+# count gate against suspend and skip, the per-anchor retry cap,
+# `status`'s two owed lines, and `run --force` against the run lock.
 #
 # Sources a scratch copy of the REAL script with only its command dispatch
 # removed, against a scratch state dir. The clock is a `date` shim on PATH
@@ -11,7 +11,9 @@
 # in NAS_SMART_DRIVES.
 #
 # SCRIPT=<path> runs the suite against another copy. Controls: b67c56f's
-# nas-maint fails G1, G1b, G1d, G1e, R2, R3, W1, W2 and W4.
+# nas-maint fails G1, G1b, G1d, G1e, R2, R3, W1, W2 and W4; d80b154's
+# fails F1; a copy with the run-lock check moved above the phase-file
+# check fails F3.
 set -u
 export TZ=America/Los_Angeles
 TOP=$(cd "$(dirname "$0")/../.." && pwd)
@@ -35,11 +37,15 @@ EOF
 printf '#!/bin/sh\nexit 1\n' > "$R/bin/zpool"
 printf '#!/bin/sh\nexit 0\n' > "$R/bin/logger"
 printf '#!/bin/sh\necho yes\n' > "$R/bin/timedatectl"
+# For the force cases: a pool with no resilver, and a systemctl that
+# logs its argv.
+printf '#!/bin/sh\necho "  scan: scrub repaired 0B in 01:00:00 with 0 errors"\n' > "$R/bin/zpool-idle"
+printf '#!/bin/sh\necho "$*" >> "%s/systemctl.log"\nexit 0\n' "$R" > "$R/bin/systemctl-log"
 chmod +x "$R/bin/"*
 export PATH="$R/bin:$PATH" NAS_ZPOOL=$R/bin/zpool NAS_TIMEDATECTL=$R/bin/timedatectl NAS_TIMESYNC_FILE=$R/no-timesync-file \
   NAS_MAINT_STATE_DIR=$R/maint NAS_STATE_DIR=$R/conky NAS_RUN_DIR=$R/run \
-  NAS_SMART_DRIVES="/dev/fake/a /dev/fake/b" LIB
-for v in NAS_ZPOOL NAS_TIMEDATECTL NAS_MAINT_STATE_DIR NAS_STATE_DIR NAS_RUN_DIR; do
+  NAS_SYSTEMCTL=$R/bin/systemctl-log NAS_SMART_DRIVES="/dev/fake/a /dev/fake/b" LIB
+for v in NAS_ZPOOL NAS_TIMEDATECTL NAS_MAINT_STATE_DIR NAS_STATE_DIR NAS_RUN_DIR NAS_SYSTEMCTL; do
 	eval "val=\${$v:-}"
 	case "$val" in
 		"$R"/*) ;;
@@ -114,6 +120,36 @@ check W3 "owed tonight: nothing" "$(status_line 'owed tonight')" "after Sunday's
 # Sunday is also November's first, the scrub anchor.
 at '2026-10-31 20:00'; seed "$(ep '2026-10-25 03:00')"
 check W4 "owed tonight: scrub, short" "$(status_line 'owed tonight')" "Saturday before a DST change"
+
+echo "F: run --force and the run lock"
+LOCK=$R/maint/.run.lock
+force() { : > "$R/systemctl.log"; NAS_ZPOOL=$R/bin/zpool-idle in_lib 'cmd_run short --force'; }
+# -o: the lock fd is closed in the child, so killing flock releases it
+hold() {
+  rm -f "$R/held"
+  flock -o "$LOCK" sh -c "touch '$R/held'; exec sleep 30" & HOLDER=$!
+  i=0; while [ ! -e "$R/held" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+}
+release() {
+  pkill -P "$HOLDER" 2>/dev/null; kill "$HOLDER" 2>/dev/null; wait "$HOLDER" 2>/dev/null
+  i=0; until flock -n "$LOCK" true || [ "$i" -ge 50 ]; do sleep 0.1; i=$((i + 1)); done
+}
+at '2026-12-19 10:00'; seed "$SUN13"
+hold
+out=$(force); rc=$?
+check F1 "0 1 0 1" "$rc $(printf '%s\n' "$out" | grep -c 'holds the maintenance run lock') $(wc -l < "$R/systemctl.log") $(key short_forced)" \
+  "lock held: says so, starts nothing, task stays forced"
+release
+out=$(force); rc=$?
+check F2 "0 1 start nas-maint.service" "$rc $(printf '%s\n' "$out" | grep -c 'starting now (forced)') $(cat "$R/systemctl.log")" \
+  "lock free: starts the unit (guard)"
+echo scrub > "$R/run/nas-maint.current-phase"
+hold
+out=$(force); rc=$?
+check F3 "0 1 0" "$rc $(printf '%s\n' "$out" | grep -c 'ALREADY RUNNING') $(wc -l < "$R/systemctl.log")" \
+  "phase file and lock held: the phase check answers first"
+release
+rm -f "$R/run/nas-maint.current-phase"
 
 [ -s "$R/err" ] && { echo "stderr from the script:"; head -n 20 "$R/err"; }
 echo "$PASS passed, $FAIL failed"

@@ -2817,6 +2817,16 @@ cmd_run() {
 		echo "a maintenance window is ALREADY RUNNING ($(cat "$CURRENT_PHASE_FILE" 2>/dev/null || echo '?') phase) -- $task is recorded as forced and runs when the next window opens; nothing new started now"
 		return 0
 	fi
+	# A backup capture, a window between phases or `nas-maint replace`
+	# holds the run lock with no phase file; a run started now would
+	# exit 0 at acquire_run_lock. The check holds the lock for an
+	# instant: a nas-backup capture or a window starting in that instant
+	# gives up for the night. A run taking the lock between this check
+	# and the start below still gets "starting now".
+	if ! flock -n "$RUN_LOCK_FILE" true; then
+		echo "another run holds the maintenance run lock (a backup capture, a maintenance window or a drive replacement) -- $task is recorded as forced and runs when the next window opens; nothing new started now"
+		return 0
+	fi
 	if $SYSTEMCTL start nas-maint.service; then
 		echo "$task test starting now (forced)"
 	else
