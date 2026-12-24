@@ -1,6 +1,7 @@
 # Reviewed binary files: `<sha256>  <path>`, read by tools/scrub.
 # A binary is listed only after a human review of what a byte grep cannot
-# see (compressed text): PNG text chunks, decoded font tables, archives.
-df3e2f828be6b9240bfc27451b2c40b39daa9341cba019ecfc8c4285942456d1  docs/panel.png
+# see (compressed text): PNG text chunks, GIF comment and application
+# extensions, decoded font tables, archives.
+b09ff1b96707b2d038474cd0f9a1eaf9d496007e2286a911f434f8681c74e35c  docs/panel.gif
 33128e707e5c41b028e00435bb8e8ccd7f225b41d286be77373b33404036e9ae  opt/nas-gui/www/iosevka-nas-regular.woff2
 2b7cf33759f9357cd9f589b2a83a872c71629eb41e046a90986abfda31200b42  opt/nas-gui/www/iosevka-nas-bold.woff2

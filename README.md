@@ -3,37 +3,52 @@
 </small></h1>
 
 <p>
-  nas-stack is the software that runs one home NAS: eight hard drives in a
-  ZFS RAIDZ2 pool, watched and maintained by a set of small programs, with
-  everything reported on a 5-inch USB status panel in the front of the case
-  and in a GUI on the desktop, a phone or a laptop.<br>
+  nas-stack is a minimal set of software that runs a home NAS: eight hard
+  drives in a ZFS RAIDZ2 pool, watched and maintained by small programs, with
+  everything reported on a movable 5-inch USB status panel and in a GUI on the
+  desktop, a phone or a laptop.
+</p>
+<p>
   It covers the whole life of the box: health monitoring, scheduled scrubs and
   SMART self-tests, OS backups in three tiers with file-level restore, fan
-  control, and a self-check that confirms every part is actually running.
+  control, UPS status, and a self-check that confirms every part is actually
+  running. A latching health-events counter, modeled on a fire alarm control
+  panel, keeps every fault visible until it is acknowledged, and a color-coded,
+  auto-sorted list of live connections makes unusual network traffic stand out.
+</p>
+<p>
+  <b>Light at idle:</b> the always-on services (headless X server, conky,
+  frame copier, web server, fan control) use about 45 MB of memory together,
+  measured with systemd's per-service accounting. That leaves out ZFS's own
+  memory, the remote-access <code>sshd</code> (off on this box), and the GUI
+  window and maintenance jobs while they run.
 </p>
 
 <p>
   <b>Built with:</b> POSIX shell, Python 3, Lua (conky), C (a Linux DRM
   driver, DKMS), systemd units and timers, ZFS, OpenSSH, GTK/WebKit and
-  plain HTML/JS.
+  HTML/JS.
 </p>
 
 <p align="center">
-  <img src="docs/panel.png" width="800" alt="The 800x480 status panel: pool state, CPU, temperatures, drive health, network connections">
-  <br><small>The status panel (a test render: the connection rows use documentation addresses)</small>
+  <img src="docs/panel.gif" width="800" alt="The 800x480 status panel cycling through five demo scenes: healthy idle, scrub in progress, a latched drive fault, heavy load, and stale feeders turning grey">
+  <br><small>A rough demo, not a capture of the running box: five test renders
+  from made-up data (fake drives, documentation-range addresses). The memory,
+  network and CPU graphs are live readings from the machine that drew them,
+  and were filled faster than the panel's normal 2-second refresh.</small>
 </p>
 
 <h2>What it does</h2>
 <ul>
 <li>Color-coded CPU activity and temperature monitoring, per core</li>
 <li>Storage usage for the pool, its datasets and the boot disk</li>
-<li>Scheduled scrubs and SMART self-tests, with retry limits and operator overrides</li>
+<li>Scheduled scrubs and SMART self-tests (short and long) with retry limits and operator overrides</li>
 <li>Weekly OS backups in three tiers: ZFS snapshots on the pool, an encrypted copy on the boot disk, and an on-demand sync to an offline, bootable rescue SSD</li>
-<li>A latching health-events counter, so a fault stays visible until acknowledged</li>
+<li>A latching health-events counter, so a fault stays visible until acknowledged, color coded by severity with self-monitoring to detect when a fault-checker goes offline</li>
 <li>Drive-bay fan regulation from the hottest drive's temperature</li>
 <li>Network activity and a classified list of live connections</li>
 <li>A desktop and remote GUI whose buttons can start maintenance only when it is safe to</li>
-<li>Self-monitoring: <code>nas-doctor</code> checks that every unit, timer, feeder and file is live</li>
+<li>Self-monitoring and diagnostics: <code>nas-doctor</code> checks that every unit, timer, feeder and file is live</li>
 </ul>
 
 <h2>Architecture</h2>
@@ -45,9 +60,11 @@
   health, scrubs, backups) run from systemd timers and write small state files
   that the display reads. The display itself runs only a few quick read-only
   commands (<code>zpool list</code>, <code>zfs list</code>, <code>df</code>),
-  every 30 to 60 seconds.<br>
-  conky draws into a headless X server, and <code>nas-fbcopy</code> copies each
-  changed frame to the panel through a patched DRM driver.<br>
+  every 30 to 60 seconds. The fastest readings (CPU, network, connections)
+  refresh every 2 seconds.<br>
+  Conky draws into a headless X server, and <code>nas-fbcopy</code> checks for
+  a changed frame every 0.25 seconds and sends only changed frames to the panel
+  through a patched DRM driver.<br>
   The GUI reads an allowlisted export of the same state. Its buttons never run
   anything directly: a press is written to a spool, and a separate service
   re-checks every condition before it starts a job.
@@ -55,6 +72,9 @@
 
 <h2>Engineering highlights</h2>
 <ul>
+<li><b>Readable at a glance.</b> Readings are color-coded by zone, so a look
+  from across the room shows roughly what the machine is doing. Detail
+  such as the error log is condensed into the latching events counter.</li>
 <li><b>Unknown is not shown as healthy.</b> Health readings that are missing,
   stale or unparseable fall back to grey, and a check that cannot get an answer (a <code>zpool status</code>
   that times out, say) counts as "unknown", which makes gates refuse rather
@@ -98,16 +118,29 @@ bash opt/nas-conky/SCRUB_TESTS.sh
   the installed units and files. Two kinds go further.
   <code>REPLACE_TESTS.sh</code> builds a throwaway file-backed ZFS pool (never
   the real one) to rehearse a drive replacement.
-  <code>LIVE_CONKY_TEST.sh</code> and <code>LIVE_SPOOL_TEST.sh</code> check
-  the running system and are meant to be run by hand on the box itself.
+  <code>LIVE_CONKY_TEST.sh</code>, <code>LIVE_SPOOL_TEST.sh</code> and
+  <code>SANDBOX_PROBE.sh</code> check the running system and are meant to be
+  run by hand on the box itself.
 </p>
 
 <h2>Status display</h2>
 <p>
-  The panel is a BeadaPanel 5C, an 800x480 USB LCD. The existing Linux driver was
-  built to make it a second monitor for the desktop and needed significant
-  changes; it now runs independently of the desktop environment.<br>
-  The conky layout is tuned to the panel's 800x480 resolution.
+  The panel is a BeadaPanel 5C, an 800x480 USB LCD. Its open-source Linux
+  driver (JT365/beada, with Raspberry Pi and Ubuntu kernel branches) made it a
+  second monitor, and had defects that could take the machine down: an
+  allocation failure was reported as success and the first frame was written
+  to address 0, every unplug leaked DMA memory, and a race could wedge the
+  transmitter. The patched driver fixes these; its provenance file records
+  120 probe/disconnect cycles with zero kernel warnings and no measurable
+  memory growth (<code>usr/src/beadadrm-1.1/README.provenance</code>).<br>
+  The panel runs apart from the desktop: X is told not to adopt it, conky
+  draws into a headless X server, and <code>nas-fbcopy</code> sends the
+  frames.<br>
+  The conky layout is hand-placed for the 800x480 screen. Conky's own
+  built-ins draw the clock, memory, network and CPU graphs; everything else
+  comes from small Lua samplers and getters in <code>poll.lua</code>, so a new
+  reading is a sampler, a getter and a layout edit that reuse the existing
+  zone colors and feeders.
 </p>
 
 <h2>Repository layout</h2>
@@ -116,6 +149,8 @@ bash opt/nas-conky/SCRUB_TESTS.sh
 <tr><th>Path</th><th>What</th></tr>
 <tr><td><code>usr/local/bin/nas-*</code></td><td>the programs: <code>nas-maint</code>, <code>nas-backup</code>, <code>nas-doctor</code>, the feeders, fan control, framebuffer copy, the GUI's export, web server and request handler</td></tr>
 <tr><td><code>usr/local/sbin/nas-remote-gate</code></td><td>the forced command for remote devices</td></tr>
+<tr><td><code>usr/local/lib/nas-stack/</code></td><td>Python modules the GUI programs share (the export allowlist, reader demand)</td></tr>
+<tr><td><code>usr/share/applications/</code></td><td>the GUI's desktop launcher</td></tr>
 <tr><td><code>etc/systemd/system/</code></td><td>units and timers</td></tr>
 <tr><td><code>etc/</code> (other)</td><td>tmpfiles, logrotate, sshd, module and X configuration</td></tr>
 <tr><td><code>opt/nas-conky/</code></td><td>the panel (<code>poll.lua</code>, <code>nas-panel.conf</code>) and the maintenance and panel test suites</td></tr>
@@ -124,7 +159,7 @@ bash opt/nas-conky/SCRUB_TESTS.sh
 <tr><td><code>usr/src/beadadrm-1.1/</code></td><td>the panel's DRM driver (DKMS)</td></tr>
 <tr><td><code>device/</code></td><td>the helper a laptop or phone runs to show the GUI</td></tr>
 <tr><td><code>site.example/</code></td><td>the shape of the untracked site directory</td></tr>
-<tr><td><code>tools/</code></td><td><code>install</code>, <code>scrub</code> and <code>mkfont</code></td></tr>
+<tr><td><code>tools/</code></td><td><code>install</code>, <code>scrub</code> (with its reviewed-binaries list), <code>mkfont</code>, and the tests for install and scrub</td></tr>
 <tr><td><code>hooks/</code></td><td><code>pre-commit</code> and <code>pre-push</code></td></tr>
 <tr><td><code>docs/</code></td><td>the images in this README</td></tr>
 </table>

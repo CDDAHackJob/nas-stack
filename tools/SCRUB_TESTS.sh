@@ -125,6 +125,25 @@ check G11 1 $? "pre-push refuses an annotated tag naming a deny value"
 git tag -d v1 >/dev/null; git tag -a v2 -m "release" "$good"; tsha=$(git rev-parse v2)
 printf 'refs/tags/v2 %s refs/tags/v2 %s\n' "$tsha" "$z" | hooks/pre-push origin >/dev/null 2>&1
 check G12 0 $? "pre-push passes a clean annotated tag"
+# A side branch behind a master that already published bad1 and bad2: only
+# commits off the mirrored master are scanned (a plain good..side range
+# would sweep in bad1 and bad2 and refuse G21).
+git update-ref refs/remotes/origin/master "$bad2"
+side1=$(git commit-tree "$(git rev-parse "$bad2^{tree}")" -p "$bad2" -m "side")
+side2=$(git commit-tree "$(git rev-parse "$bad2^{tree}")" -p "$side1" -m "side names Ada")
+printf 'refs/heads/side %s refs/heads/side %s\n' "$side1" "$good" | hooks/pre-push origin >/dev/null 2>&1
+check G21 0 $? "pre-push skips commits the mirrored master already published"
+printf 'refs/heads/side %s refs/heads/side %s\n' "$side2" "$good" | hooks/pre-push origin >/dev/null 2>&1
+check G22 1 $? "pre-push still refuses a new bad commit on that branch"
+git update-ref -d refs/remotes/origin/master
+# The same commits on an unmirrored remote branch are not public yet: taking
+# them to master (or a new tag) scans them again.
+git update-ref refs/remotes/origin/experimental "$bad2"
+printf 'refs/heads/master %s refs/heads/master %s\n' "$side1" "$good" | hooks/pre-push origin >/dev/null 2>&1
+check G23 1 $? "pre-push rescans an unmirrored branch's commits bound for master"
+printf 'refs/tags/v3 %s refs/tags/v3 %s\n' "$side1" "$z" | hooks/pre-push origin >/dev/null 2>&1
+check G24 1 $? "pre-push rescans them for a new tag"
+git update-ref -d refs/remotes/origin/experimental
 ln -s /etc/hostname lnk; git add lnk; git commit -q -m "link" 2>/dev/null; check G13 1 $? "staged symlink refused by pre-commit"
 git rm -q --cached lnk; rm lnk
 printf '#!/bin/sh\necho hi\n' > s.sh; git add s.sh; git update-index --chmod=-x s.sh

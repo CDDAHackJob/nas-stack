@@ -1,13 +1,18 @@
 #!/bin/sh
 # pre-push -- scrub every commit about to be pushed: tree, path names,
-# message, author and committer. A commit that reaches Forgejo syncs to the
-# public mirror at once, and a force-push erases nothing there, so this is
-# the last check. git feeds "<local ref> <local sha> <remote ref> <remote sha>"
-# lines on stdin; $1 is the remote's name.
+# message, author and committer. The Forgejo push mirror publishes master
+# and every tag to public GitHub at once, and a force-push erases nothing
+# there, so this is the last check. git feeds "<local ref> <local sha>
+# <remote ref> <remote sha>" lines on stdin; $1 is the remote's name.
 set -u
 remote=$1
 scrub="$(git rev-parse --show-toplevel)/tools/scrub"
 zero=0000000000000000000000000000000000000000
+# The mirrored branch: commits already on it went public when they were
+# pushed, so refusing them now protects nothing. Every other branch is
+# private to Forgejo, and its commits are scanned again when they head for
+# master or a tag.
+published=refs/remotes/$remote/master
 bad=0
 while read -r lref lsha rref rsha; do
 	[ "$lsha" = "$zero" ] && continue          # deleting a ref: nothing to scrub
@@ -15,13 +20,13 @@ while read -r lref lsha rref rsha; do
 	if [ "$(git cat-file -t "$lsha")" = tag ]; then
 		"$scrub" tag "$lsha" || bad=1
 	fi
-	# A rev-list failure (say, a remote sha this clone lacks: fetch first)
-	# refuses the push; it never passes it unscrubbed.
-	if [ "$rsha" = "$zero" ]; then
-		commits=$(git rev-list "$lsha" --not --remotes="$remote") || { bad=1; continue; }
-	else
-		commits=$(git rev-list "$rsha..$lsha") || { bad=1; continue; }
-	fi
+	# Scan the commits on neither the remote ref being updated nor the
+	# mirrored branch. A rev-list failure (say, a remote sha this clone
+	# lacks: fetch first) refuses the push; it never passes it unscrubbed.
+	set --
+	[ "$rsha" = "$zero" ] || set -- "$rsha"
+	git rev-parse -q --verify "$published" >/dev/null && set -- "$@" "$published"
+	commits=$(git rev-list "$lsha" --not "$@") || { bad=1; continue; }
 	for c in $commits; do
 		"$scrub" commit "$c" || bad=1
 	done
